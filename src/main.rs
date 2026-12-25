@@ -1858,12 +1858,13 @@ fn decrypt_password(encrypted: &str, secret: &str) -> Result<String, String> {
     String::from_utf8(plaintext).map_err(|e| e.to_string())
 }
 
+// ListBox filtresi satırları `visible` değil `child-visible` ile gizler.
 fn first_visible_index(list_box: &gtk::ListBox) -> Option<i32> {
     let mut idx = 0;
     loop {
         match list_box.row_at_index(idx) {
             None => return None,
-            Some(row) if row.is_visible() => return Some(idx),
+            Some(row) if row.is_child_visible() => return Some(idx),
             _ => idx += 1,
         }
     }
@@ -1877,7 +1878,7 @@ fn select_first_visible(list_box: &gtk::ListBox) {
                 list_box.select_row(None::<&gtk::ListBoxRow>);
                 break;
             }
-            Some(row) if row.is_visible() => {
+            Some(row) if row.is_child_visible() => {
                 list_box.select_row(Some(&row));
                 break;
             }
@@ -2216,6 +2217,22 @@ fn show_password_manager_dialog(window: &gtk::ApplicationWindow, secret: String,
         close_btn.connect_clicked(move |_| dialog.close());
     }
 
+    // Arama kutusunda Enter → seçili şifreyi kullan
+    {
+        let dialog = dialog.clone();
+        let active_terminal = active_terminal.clone();
+        let passwords = passwords.clone();
+        let list_box = list_box.clone();
+        search_entry.connect_activate(move |_| {
+            // search-changed gecikmeli gelir; seçim güncel metne uymuyorsa yenile
+            list_box.invalidate_filter();
+            if !list_box.selected_row().is_some_and(|row| row.is_child_visible()) {
+                select_first_visible(&list_box);
+            }
+            password_paste_selected(&dialog, &active_terminal, &list_box, &passwords);
+        });
+    }
+
     // Row activated: Enter or double-click → paste
     {
         let dialog = dialog.clone();
@@ -2224,6 +2241,52 @@ fn show_password_manager_dialog(window: &gtk::ApplicationWindow, secret: String,
         list_box.connect_row_activated(move |lb, _| {
             password_paste_selected(&dialog, &active_terminal, lb, &passwords);
         });
+    }
+
+    // Alt+↑/↓ → seçili şifreyi görünür komşusunun yerine taşı
+    {
+        let ctrl = gtk::EventControllerKey::new();
+        ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let passwords = passwords.clone();
+        let list_box = list_box.clone();
+        let secret = secret.clone();
+        ctrl.connect_key_pressed(move |_, key, _, state| {
+            let step = match key {
+                gdk::Key::Up => -1,
+                gdk::Key::Down => 1,
+                _ => return gtk::glib::Propagation::Proceed,
+            };
+            if !state.contains(gdk::ModifierType::ALT_MASK) {
+                return gtk::glib::Propagation::Proceed;
+            }
+            let Some(row) = list_box.selected_row().filter(|r| r.is_child_visible()) else {
+                return gtk::glib::Propagation::Stop;
+            };
+            let from = row.index();
+            let mut to = from + step;
+            // Filtrede gizli satırları atla
+            while to >= 0 && list_box.row_at_index(to).is_some_and(|r| !r.is_child_visible()) {
+                to += step;
+            }
+            if to < 0 || list_box.row_at_index(to).is_none() {
+                return gtk::glib::Propagation::Stop;
+            }
+            {
+                let mut pwds = passwords.borrow_mut();
+                let entry = pwds.remove(from as usize);
+                pwds.insert(to as usize, entry);
+                save_passwords(&pwds, &secret);
+            }
+            let had_focus = row.has_focus();
+            list_box.remove(&row);
+            list_box.insert(&row, to);
+            list_box.select_row(Some(&row));
+            if had_focus {
+                row.grab_focus();
+            }
+            gtk::glib::Propagation::Stop
+        });
+        dialog.add_controller(ctrl);
     }
 
     // Delete key removes selected entry
