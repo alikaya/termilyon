@@ -5,6 +5,19 @@ All notable changes to Termilyon are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.14] - 2026-12-26
+
+### Added
+- **Reorder passwords** — `Alt+Up/Down` in the password manager moves the
+  selected entry, and the new order is saved. While a filter is active, hidden
+  entries are skipped.
+- **Use a password straight from the filter** — pressing `Enter` in the password
+  manager's search box sends the selected password to the terminal.
+
+### Fixed
+- Filtering in the password and SSH managers now selects the first matching
+  entry; previously an entry hidden by the filter could stay selected.
+
 ## [0.1.13] - 2026-10-10
 
 ### Added
@@ -34,5 +47,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in a tab that had multiple panels. The same reentrancy issue on window
   re-activation was hardened as well.
 
+[0.1.14]: https://github.com/alikaya/termilyon/releases/tag/v0.1.14
 [0.1.13]: https://github.com/alikaya/termilyon/releases/tag/v0.1.13
 [0.1.12]: https://github.com/alikaya/termilyon/releases/tag/v0.1.12
