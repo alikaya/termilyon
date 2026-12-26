@@ -1407,6 +1407,9 @@ fn apply_tab_styles(
         active_bg.to_str()
     ));
     css.push_str(".terminal-tabs tab > * { background-color: transparent; }");
+    // GTK 4.24+ ext-background-effect protokolüne kaydolur; blur alanı bildirilmezse
+    // Hyprland pencerede blur'u kapatır. GTK alanı yalnız yarıçap >= 20px ise bildirir.
+    css.push_str("window { backdrop-filter: blur(20px); }");
     css.push_str(&format!(
         ".terminal-tabs tab label, .terminal-tabs tab button {{ color: {}; }}",
         inactive_fg.to_str()
