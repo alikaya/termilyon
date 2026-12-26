@@ -5,6 +5,13 @@ All notable changes to Termilyon are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.15] - 2026-12-26
+
+### Fixed
+- **Background blur on Hyprland** — with GTK 4.24 or newer, Hyprland no longer
+  blurred the background behind translucent Termilyon windows. Termilyon now
+  requests blur for the whole window.
+
 ## [0.1.14] - 2026-12-26
 
 ### Added
@@ -47,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in a tab that had multiple panels. The same reentrancy issue on window
   re-activation was hardened as well.
 
+[0.1.15]: https://github.com/alikaya/termilyon/releases/tag/v0.1.15
 [0.1.14]: https://github.com/alikaya/termilyon/releases/tag/v0.1.14
 [0.1.13]: https://github.com/alikaya/termilyon/releases/tag/v0.1.13
 [0.1.12]: https://github.com/alikaya/termilyon/releases/tag/v0.1.12
