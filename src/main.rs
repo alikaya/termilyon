@@ -1,3 +1,5 @@
+mod session;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::env;
@@ -85,6 +87,9 @@ struct Config {
     split_resizer_size: i32,
     keybindings: KeyBindings,
     secret: String,
+    // Oturum geri yüklenirken kendiliğinden başlatılacak programlar
+    session_autorun: Vec<String>,
+    session_autosave: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,6 +106,8 @@ struct RawConfig {
     split_resizer_size: Option<i32>,
     keybindings: Option<RawKeyBindings>,
     secret: Option<String>,
+    session_autorun: Option<Vec<String>>,
+    session_autosave: Option<bool>,
 }
 
 #[derive(Debug, Parser)]
@@ -129,6 +136,7 @@ struct KeyBindings {
     ssh_manager: KeyBinding,
     password_manager: KeyBinding,
     dev_manager: KeyBinding,
+    session_manager: KeyBinding,
     tab_switch: Vec<KeyBinding>,
     move_panel_to_tab: Vec<KeyBinding>,
 }
@@ -158,6 +166,7 @@ struct RawKeyBindings {
     ssh_manager: Option<String>,
     password_manager: Option<String>,
     dev_manager: Option<String>,
+    session_manager: Option<String>,
     tab_1: Option<String>,
     tab_2: Option<String>,
     tab_3: Option<String>,
@@ -185,6 +194,8 @@ impl Config {
             split_resizer_size: 6,
             keybindings: default_keybindings(),
             secret: String::new(),
+            session_autorun: ["claude", "nvim", "htop", "ssh"].map(String::from).to_vec(),
+            session_autosave: true,
         };
 
         if let Some(path) = config_path() {
@@ -227,6 +238,12 @@ impl Config {
                     }
                     if let Some(secret) = raw.secret {
                         config.secret = secret;
+                    }
+                    if let Some(session_autorun) = raw.session_autorun {
+                        config.session_autorun = session_autorun;
+                    }
+                    if let Some(session_autosave) = raw.session_autosave {
+                        config.session_autosave = session_autosave;
                     }
                 }
             }
@@ -317,6 +334,7 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
             glib::ControlFlow::Continue
         });
     }
+    session::start_autosave(&window, &notebook, &config);
     {
         let notebook_close = notebook.clone();
         let window_close = window.clone();
@@ -576,6 +594,21 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
             return gtk::glib::Propagation::Stop;
         }
 
+        if config_clone
+            .borrow()
+            .keybindings
+            .session_manager
+            .matches(key, state)
+        {
+            session::show_session_manager_dialog(
+                &window_clone,
+                &notebook_clone,
+                &config_clone,
+                &counter_clone,
+            );
+            return gtk::glib::Propagation::Stop;
+        }
+
         // Shift basılıyken rakam tuşları sembol üretir (Shift+1 → "!"), bu yüzden
         // panel taşıma kısayolları tuşun Shift'siz haliyle eşleştirilir.
         let unshifted_key = gdk::Display::default()
@@ -803,12 +836,17 @@ fn split_current_tab(
     attach_font_scroll_handler(&new_terminal.terminal, config);
 }
 
-// `existing` paneli böler; `new_child` sağa (Horizontal) ya da alta (Vertical) yerleşir.
-fn split_with(existing: &gtk::Widget, new_child: &gtk::Widget, orientation: gtk::Orientation) {
+fn new_split(orientation: gtk::Orientation) -> gtk::Paned {
     let paned = gtk::Paned::new(orientation);
     paned.set_wide_handle(true);
     paned.set_hexpand(true);
     paned.set_vexpand(true);
+    paned
+}
+
+// `existing` paneli böler; `new_child` sağa (Horizontal) ya da alta (Vertical) yerleşir.
+fn split_with(existing: &gtk::Widget, new_child: &gtk::Widget, orientation: gtk::Orientation) {
+    let paned = new_split(orientation);
 
     replace_widget_in_parent(existing, paned.upcast_ref());
 
@@ -1692,6 +1730,7 @@ fn show_keybindings_dialog(window: &gtk::ApplicationWindow, config: &Config) {
     add_keybinding_row(&list, "Show keybindings", &config.keybindings.show_keybindings);
     add_keybinding_row(&list, "SSH manager", &config.keybindings.ssh_manager);
     add_keybinding_row(&list, "Password manager", &config.keybindings.password_manager);
+    add_keybinding_row(&list, "Session manager", &config.keybindings.session_manager);
     add_keybinding_row(&list, "Focus left", &config.keybindings.focus_left);
     add_keybinding_row(&list, "Focus right", &config.keybindings.focus_right);
     add_keybinding_row(&list, "Focus up", &config.keybindings.focus_up);
@@ -2708,6 +2747,7 @@ fn default_keybindings() -> KeyBindings {
         ssh_manager: parse_keybinding("Ctrl+Shift+S").unwrap(),
         password_manager: parse_keybinding("Ctrl+Shift+A").unwrap(),
         dev_manager: parse_keybinding("Ctrl+Shift+B").unwrap(),
+        session_manager: parse_keybinding("Ctrl+Shift+O").unwrap(),
         tab_switch: (1..=9)
             .map(|n| parse_keybinding(&format!("Alt+{n}")).unwrap())
             .collect(),
@@ -2768,6 +2808,9 @@ fn apply_keybindings(bindings: &mut KeyBindings, raw: RawKeyBindings) {
     }
     if let Some(value) = raw.dev_manager.and_then(|s| parse_keybinding(&s)) {
         bindings.dev_manager = value;
+    }
+    if let Some(value) = raw.session_manager.and_then(|s| parse_keybinding(&s)) {
+        bindings.session_manager = value;
     }
 
     let tabs = [

@@ -45,6 +45,8 @@ tab_title = "Terminal"
 tab_bar_position = "top"
 theme_file = "themes/catppuccin-mocha.toml"
 ssh_tab_bg = "#6F4E5A"
+session_autorun = ["claude", "nvim", "htop", "ssh"]
+session_autosave = true
 
 [keybindings]
 new_tab = "Ctrl+Shift+T"
@@ -150,9 +152,20 @@ Defaults (all can be changed via config):
 - `Ctrl+Shift+K`: show keybindings
 - `Ctrl+Shift+S`: SSH server manager (add/delete/connect)
 - `Ctrl+Shift+A`: Password manager (add/delete/paste)
+- `Ctrl+Shift+O`: Session manager (save/restore/delete), config key `session_manager`
 - `Alt+Left/Right/Up/Down`: move focus between splits
 - `Alt+1..9`: switch tab
 - `Shift+Alt+1..9`: move focused panel to that tab, below its last active panel (opens a new tab if it does not exist; the source tab closes if it becomes empty)
+
+## Sessions
+
+The session manager saves the tabs, split layout, tab names, working directories and running commands of the window under a name, and restores them later. Saving under an existing name updates it.
+
+- Restored tabs are added to the current window. A window holding only one idle shell in the home directory is replaced.
+- Programs in `session_autorun` start by themselves; any other command is typed at the prompt and waits for `Enter`. `ssh` with a remote command and `claude` with a prompt also wait. `claude` continues the latest conversation of the directory.
+- Programs are started again, not resumed: unsaved work and scrollback are not restored.
+- Each window is also saved automatically while it is open and when it closes (`session_autosave = false` turns this off). The last 5 closed windows are listed as "Son oturum".
+- Files: `~/.config/termilyon/sessions.toml` and `~/.local/state/termilyon/autosave/`. They are readable only by you, but contain command lines as typed, including any secrets passed as arguments.
 
 ## Split/Exit Behavior
 

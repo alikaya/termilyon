@@ -7,6 +7,8 @@ tab_title = "Terminal"
 tab_bar_position = "top"
 theme_file = "themes/catppuccin-mocha.toml"
 ssh_tab_bg = "#6F4E5A"
+session_autorun = ["claude", "nvim", "htop", "ssh"]
+session_autosave = true
 split_resizer_hover_bg = "#89B4FA"
 split_resizer_size = 3
 
@@ -24,6 +26,7 @@ show_keybindings = "Ctrl+Shift+K"
 ssh_manager = "Ctrl+Shift+S"
 password_manager = "Ctrl+Shift+A"
 dev_manager = "Ctrl+Shift+B"
+session_manager = "Ctrl+Shift+O"
 focus_left = "Alt+Left"
 focus_right = "Alt+Right"
 focus_up = "Alt+Up"
