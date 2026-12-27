@@ -5,6 +5,22 @@ All notable changes to Termilyon are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.16] - 2026-12-27
+
+### Added
+- **Session manager** — `Ctrl+Shift+O` (config key `session_manager`) saves the
+  window's tabs, split layout, tab names, working directories and running
+  commands under a name, and restores or deletes saved sessions.
+- **Program restart on restore** — programs listed in `session_autorun`
+  (default: `claude`, `nvim`, `htop`, `ssh`) start by themselves; any other
+  command is typed at the prompt and waits for `Enter`. Programs are started
+  again, not resumed: unsaved work and scrollback are not restored.
+- **Automatic session saving** — each window is saved while it is open and when
+  it closes, and the last 5 closed windows can be restored from the session
+  manager. Set `session_autosave = false` to turn this off. Saved files are
+  readable only by you, but contain command lines as typed, including any
+  secrets passed as arguments.
+
 ## [0.1.15] - 2026-12-26
 
 ### Fixed
