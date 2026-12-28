@@ -74,7 +74,7 @@ impl Node {
 impl Session {
     fn summary(&self) -> String {
         let panels: usize = self.tabs.iter().map(|tab| tab.root.panel_count()).sum();
-        format!("{} sekme, {} panel", self.tabs.len(), panels)
+        format!("{}, {}", count(self.tabs.len(), "tab"), count(panels, "panel"))
     }
 
     // Ev klasöründe boş duran tek panel; saklamaya değer bir şey yok.
@@ -86,6 +86,10 @@ impl Session {
             _ => false,
         }
     }
+}
+
+fn count(number: usize, noun: &str) -> String {
+    format!("{number} {noun}{}", if number == 1 { "" } else { "s" })
 }
 
 fn home_dir() -> Option<String> {
@@ -601,9 +605,9 @@ struct PanelCommand {
 impl PanelCommand {
     fn badge(&self, long: bool) -> &'static str {
         match (self.starts_itself, long) {
-            (true, true) => "▶ otomatik",
+            (true, true) => "▶ auto",
             (true, false) => "▶",
-            (false, true) => "⏎ Enter bekler",
+            (false, true) => "⏎ waits for Enter",
             (false, false) => "⏎",
         }
     }
@@ -613,7 +617,7 @@ fn panel_info(node: &Node, autorun: &[String], shell: &str) -> Option<PanelInfo>
     let Node::Panel { cwd, command } = node else { return None };
     let folder = match (cwd, home_dir()) {
         (None, _) => "~".to_string(),
-        (Some(dir), _) if !Path::new(dir).is_dir() => format!("{dir} (klasör yok)"),
+        (Some(dir), _) if !Path::new(dir).is_dir() => format!("{dir} (missing folder)"),
         (Some(dir), Some(home)) => match dir.strip_prefix(&home) {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
             _ => dir.clone(),
@@ -710,7 +714,7 @@ fn preview_tile(info: &PanelInfo, size: Rect) -> gtk::Box {
             glib::markup_escape_text(&command.rest),
         )),
         None => {
-            title.set_text("Boş kabuk");
+            title.set_text("Idle shell");
             title.add_css_class("session-faded");
         }
     }
@@ -746,19 +750,19 @@ fn render_preview(container: &gtk::Box, session: Option<&Session>, config: &Conf
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         header.set_margin_start(4);
         header.set_margin_end(4);
-        let title = tab.title.clone().unwrap_or_else(|| format!("Sekme {}", index + 1));
+        let title = tab.title.clone().unwrap_or_else(|| format!("Tab {}", index + 1));
         header.append(&preview_label(&title, &["session-card-title"]));
         if index == session.active_tab as usize {
             card.add_css_class("active");
-            header.append(&preview_badge("Etkin", "active"));
+            header.append(&preview_badge("Active", "active"));
         }
-        let count = preview_label(
-            &format!("{} panel", tab.root.panel_count()),
+        let panels = preview_label(
+            &count(tab.root.panel_count(), "panel"),
             &["session-tile-folder", "session-faded"],
         );
-        count.set_hexpand(true);
-        count.set_halign(gtk::Align::End);
-        header.append(&count);
+        panels.set_hexpand(true);
+        panels.set_halign(gtk::Align::End);
+        header.append(&panels);
         card.append(&header);
 
         let area = Rect { x: 0.0, y: 0.0, width: PREVIEW_COLUMNS, height: PREVIEW_ROWS };
@@ -816,7 +820,7 @@ fn load_entries(path: &Path) -> Result<Vec<Entry>, String> {
             .map(|text| text.to_string())
             .unwrap_or_default();
         entries.push(Entry {
-            title: format!("Son oturum {time}  —  {}", session.summary()),
+            title: format!("Last session {time}  —  {}", session.summary()),
             session,
             autosave: Some(path),
         });
@@ -852,7 +856,7 @@ pub fn show_session_manager_dialog(
     let entries = match load_entries(&path) {
         Ok(entries) => Rc::new(RefCell::new(entries)),
         Err(err) => {
-            crate::show_error_dialog(window.upcast_ref(), &format!("Oturumlar okunamadı: {err}"));
+            crate::show_error_dialog(window.upcast_ref(), &format!("Could not read sessions: {err}"));
             return;
         }
     };
@@ -872,7 +876,7 @@ pub fn show_session_manager_dialog(
 
     let save_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let name_entry = gtk::Entry::new();
-    name_entry.set_placeholder_text(Some("Oturum adı..."));
+    name_entry.set_placeholder_text(Some("Session name..."));
     name_entry.set_hexpand(true);
     let save_btn = gtk::Button::with_label("Save");
     save_box.append(&name_entry);
@@ -964,7 +968,7 @@ pub fn show_session_manager_dialog(
                     *entries.borrow_mut() = loaded;
                     populate_list(&list_box, &entries.borrow());
                 }
-                Err(err) => crate::show_error_dialog(dialog.upcast_ref(), &format!("Oturum kaydedilemedi: {err}")),
+                Err(err) => crate::show_error_dialog(dialog.upcast_ref(), &format!("Could not save session: {err}")),
             }
         })
     };
@@ -1213,7 +1217,7 @@ mod tests {
         assert_eq!(check("/tmp", "/usr/bin/make -j 4"), expected("make", "-j 4", false));
         assert_eq!(check("/tmp", "claude"), expected("claude", "--continue", true));
         assert_eq!(check("/yok-boyle", "htop"), expected("htop", "", false));
-        assert_eq!(info(&panel("/yok-boyle", None)).folder, "/yok-boyle (klasör yok)");
+        assert_eq!(info(&panel("/yok-boyle", None)).folder, "/yok-boyle (missing folder)");
         assert_eq!(info(&panel(&home_dir().unwrap(), None)).folder, "~");
     }
 

@@ -2,6 +2,20 @@
 
 Termilyon is a GTK4 + VTE based terminal emulator for Linux. It supports tabs, splits, configurable keybindings, and theme files loaded from TOML.
 
+## Demo
+
+**Tabs and panels** — split, rename, move between panels and move a panel to another tab.
+
+![Splitting panels, renaming a tab and moving a panel to another tab](docs/panels.gif)
+
+**Sessions** — save a window, preview it and restore its tabs, panels, folders and programs.
+
+![Saving a session, closing the window, previewing and restoring it](docs/sessions.gif)
+
+**SSH and password managers** — connect to a saved server and send a stored password to the terminal.
+
+![Connecting to a server and sending the key passphrase from the password manager](docs/ssh.gif)
+
 ## Features
 
 - Tabs with close buttons
@@ -162,10 +176,10 @@ Defaults (all can be changed via config):
 The session manager saves the tabs, split layout, tab names, working directories and running commands of the window under a name, and restores them later. Saving under an existing name updates it.
 
 - Restored tabs are added to the current window. A window holding only one idle shell in the home directory is replaced.
-- `Space` or the Preview button shows the selected session's tabs and panels to scale, with each folder and command. `▶ otomatik` starts by itself, `⏎ Enter bekler` waits for `Enter`.
+- `Space` or the Preview button shows the selected session's tabs and panels to scale, with each folder and command. `▶ auto` starts by itself, `⏎ waits for Enter` waits for `Enter`.
 - Programs in `session_autorun` start by themselves; any other command is typed at the prompt and waits for `Enter`. `ssh` with a remote command and `claude` with a prompt also wait. `claude` continues the latest conversation of the directory.
 - Programs are started again, not resumed: unsaved work and scrollback are not restored.
-- Each window is also saved automatically while it is open and when it closes (`session_autosave = false` turns this off). The last 5 closed windows are listed as "Son oturum".
+- Each window is also saved automatically while it is open and when it closes (`session_autosave = false` turns this off). The last 5 closed windows are listed as "Last session".
 - Files: `~/.config/termilyon/sessions.toml` and `~/.local/state/termilyon/autosave/`. They are readable only by you, but contain command lines as typed, including any secrets passed as arguments.
 
 ## Split/Exit Behavior

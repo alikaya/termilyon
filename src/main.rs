@@ -354,8 +354,8 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
             dialog.set_title(Some("Termilyon"));
             dialog.set_modal(true);
             dialog.set_transient_for(Some(&window_close));
-            let no_btn = dialog.add_button("Hayır", gtk::ResponseType::No);
-            let yes_btn = dialog.add_button("Evet", gtk::ResponseType::Yes);
+            let no_btn = dialog.add_button("No", gtk::ResponseType::No);
+            let yes_btn = dialog.add_button("Yes", gtk::ResponseType::Yes);
 
             let content = dialog.content_area();
             content.set_margin_top(14);
@@ -368,7 +368,7 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
             yes_btn.set_margin_bottom(10);
             yes_btn.set_margin_end(12);
             let label = gtk::Label::new(Some(
-                "Açık diğer sekmelerde çalışan işler olabilir. Yine de uygulama kapatılsın mı?",
+                "Other open tabs may still have running programs. Close Termilyon anyway?",
             ));
             label.set_wrap(true);
             label.set_xalign(0.0);
@@ -439,7 +439,7 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
             if !crashed.is_empty() {
                 save_dev_pids(&running.borrow());
                 if let Some(win) = window_weak.upgrade() {
-                    let msg = format!("Komut çöktü: {}", crashed.join(", "));
+                    let msg = format!("Command crashed: {}", crashed.join(", "));
                     show_error_dialog(win.upcast_ref(), &msg);
                 }
             }
@@ -1896,7 +1896,7 @@ fn decrypt_password(encrypted: &str, secret: &str) -> Result<String, String> {
 
     let data = STANDARD.decode(encrypted).map_err(|e| e.to_string())?;
     if data.len() < 13 {
-        return Err("Geçersiz şifreli veri".to_string());
+        return Err("Invalid encrypted data".to_string());
     }
     let (nonce_bytes, ciphertext) = data.split_at(12);
     let key_bytes = derive_key(secret);
@@ -1906,7 +1906,7 @@ fn decrypt_password(encrypted: &str, secret: &str) -> Result<String, String> {
 
     let plaintext = cipher
         .decrypt(nonce, ciphertext)
-        .map_err(|_| "Şifre çözme başarısız — secret anahtarı yanlış olabilir".to_string())?;
+        .map_err(|_| "Decryption failed — the secret key may be wrong".to_string())?;
     String::from_utf8(plaintext).map_err(|e| e.to_string())
 }
 
@@ -2085,18 +2085,18 @@ fn show_add_password_dialog(
 fn show_password_manager_dialog(window: &gtk::ApplicationWindow, secret: String, active_term: Option<Terminal>) {
     if secret.is_empty() {
         let dialog = gtk::Dialog::new();
-        dialog.set_title(Some("Şifre Yöneticisi"));
+        dialog.set_title(Some("Password Manager"));
         dialog.set_modal(true);
         dialog.set_transient_for(Some(window));
-        dialog.add_button("Tamam", gtk::ResponseType::Ok);
+        dialog.add_button("OK", gtk::ResponseType::Ok);
         let content = dialog.content_area();
         content.set_margin_top(16);
         content.set_margin_bottom(16);
         content.set_margin_start(16);
         content.set_margin_end(16);
         let label = gtk::Label::new(Some(
-            "Şifre yöneticisini kullanmak için config.toml dosyasına\n\
-             secret = \"gizli-anahtarınız\" satırını ekleyin.",
+            "To use the password manager, add this line to config.toml:\n\
+             secret = \"your-secret-key\"",
         ));
         label.set_wrap(true);
         content.append(&label);
@@ -2123,7 +2123,7 @@ fn show_password_manager_dialog(window: &gtk::ApplicationWindow, secret: String,
     content.set_margin_end(12);
 
     let search_entry = gtk::SearchEntry::new();
-    search_entry.set_placeholder_text(Some("Ara..."));
+    search_entry.set_placeholder_text(Some("Search..."));
     content.append(&search_entry);
 
     let list_box = gtk::ListBox::new();
@@ -2541,7 +2541,7 @@ fn show_ssh_manager_dialog(window: &gtk::ApplicationWindow, active_term: Option<
     content.set_margin_end(12);
 
     let search_entry = gtk::SearchEntry::new();
-    search_entry.set_placeholder_text(Some("Ara..."));
+    search_entry.set_placeholder_text(Some("Search..."));
     content.append(&search_entry);
 
     let list_box = gtk::ListBox::new();
@@ -2981,9 +2981,9 @@ fn process_is_running(pid: u32) -> bool {
 
 fn start_dev_command(cmd: &DevCommand, running: &RunningProcesses) -> Result<(), String> {
     let log_file = fs::File::create(log_path(&cmd.name))
-        .map_err(|e| format!("Log dosyası oluşturulamadı: {e}"))?;
+        .map_err(|e| format!("Could not create log file: {e}"))?;
     let log_stderr = log_file.try_clone()
-        .map_err(|e| format!("Log dosyası kopyalanamadı: {e}"))?;
+        .map_err(|e| format!("Could not duplicate log file handle: {e}"))?;
 
     let child = StdCommand::new("sh")
         .arg("-c")
@@ -2992,7 +2992,7 @@ fn start_dev_command(cmd: &DevCommand, running: &RunningProcesses) -> Result<(),
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_stderr))
         .spawn()
-        .map_err(|e| format!("Komut başlatılamadı: {e}"))?;
+        .map_err(|e| format!("Could not start command: {e}"))?;
 
     let pid = child.id();
     running.borrow_mut().insert(cmd.name.clone(), RunningProcess {
@@ -3019,10 +3019,10 @@ fn stop_dev_command(name: &str, running: &RunningProcesses) {
 
 fn show_error_dialog(window: &gtk::Window, message: &str) {
     let dialog = gtk::Dialog::new();
-    dialog.set_title(Some("Hata"));
+    dialog.set_title(Some("Error"));
     dialog.set_modal(true);
     dialog.set_transient_for(Some(window));
-    dialog.add_button("Tamam", gtk::ResponseType::Ok);
+    dialog.add_button("OK", gtk::ResponseType::Ok);
     let content = dialog.content_area();
     content.set_margin_top(16);
     content.set_margin_bottom(16);

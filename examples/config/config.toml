@@ -1,5 +1,5 @@
 scrollback_lines = 10000
-secret = "buraya-gizli-anahtarinizi-yazin"
+secret = "put-your-own-secret-key-here"
 font = "Fira Code 12"
 font_size = 12
 shell = "/bin/bash"
