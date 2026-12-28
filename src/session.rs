@@ -21,6 +21,10 @@ use crate::Config;
 
 const AUTOSAVE_INTERVAL_SECS: u32 = 5;
 const AUTOSAVE_KEEP: usize = 5;
+// Önizlemede bir sekme bu kadar eşit sütun ve satıra bölünür.
+const PREVIEW_COLUMNS: f64 = 100.0;
+const PREVIEW_ROWS: f64 = 30.0;
+const PREVIEW_TAB_HEIGHT: i32 = 84;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
@@ -195,6 +199,16 @@ fn restore_input(args: &[String], autorun: &[String], shell: &str) -> String {
     }
 }
 
+// Panel açılınca kabuğa yazılacak metin; önizleme de aynı metni gösterir.
+fn panel_input(cwd: Option<&str>, command: &[String], autorun: &[String], shell: &str) -> String {
+    let mut input = restore_input(command, autorun, shell);
+    // Klasör artık yoksa kabuk ev klasöründe açılır; komutu orada kendiliğinden çalıştırma.
+    if !cwd.is_some_and(|dir| Path::new(dir).is_dir()) {
+        input.truncate(input.trim_end_matches('\n').len());
+    }
+    input
+}
+
 // Klasördeki son konuşmayı sürdürür. Komutta istem metni ya da tanınmayan bir
 // argüman varsa false döner; istem ikinci kez gönderilmesin.
 fn prepare_claude(args: &mut Vec<String>) -> bool {
@@ -345,14 +359,10 @@ fn build_node(node: &Node, config: &Rc<RefCell<Config>>) -> gtk::Widget {
             let widget = crate::create_terminal_widget(&config.borrow(), cwd.clone());
             crate::attach_font_scroll_handler(&widget.terminal, config);
             if let Some(command) = command {
-                let mut input = {
+                let input = {
                     let config = config.borrow();
-                    restore_input(command, &config.session_autorun, &config.shell)
+                    panel_input(cwd.as_deref(), command, &config.session_autorun, &config.shell)
                 };
-                // Klasör artık yoksa kabuk ev klasöründe açılır; komutu orada kendiliğinden çalıştırma.
-                if !cwd.as_ref().is_some_and(|dir| Path::new(dir).is_dir()) {
-                    input.truncate(input.trim_end_matches('\n').len());
-                }
                 feed_when_ready(&widget.terminal, input);
             }
             widget.scrolled.upcast()
@@ -544,6 +554,238 @@ pub fn start_autosave(
     });
 }
 
+// ── Önizleme ───────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Rect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+// Panelleri kayıttaki oranlarla verilen alana yerleştirir.
+fn panel_rects<'a>(node: &'a Node, area: Rect, out: &mut Vec<(&'a Node, Rect)>) {
+    let Node::Split { vertical, ratio, start, end } = node else {
+        out.push((node, area));
+        return;
+    };
+    let (mut first, mut second) = (area, area);
+    if *vertical {
+        first.height = (area.height * ratio).round();
+        second.y += first.height;
+        second.height -= first.height;
+    } else {
+        first.width = (area.width * ratio).round();
+        second.x += first.width;
+        second.width -= first.width;
+    }
+    panel_rects(start, first, out);
+    panel_rects(end, second, out);
+}
+
+struct PanelInfo {
+    folder: String,
+    command: Option<PanelCommand>,
+}
+
+struct PanelCommand {
+    program: String,
+    // Programdan sonra gelen, kabuğa yazılacak metin
+    rest: String,
+    line: String,
+    // false ise satırda bekler, kullanıcı Enter'a basar
+    starts_itself: bool,
+}
+
+impl PanelCommand {
+    fn badge(&self, long: bool) -> &'static str {
+        match (self.starts_itself, long) {
+            (true, true) => "▶ otomatik",
+            (true, false) => "▶",
+            (false, true) => "⏎ Enter bekler",
+            (false, false) => "⏎",
+        }
+    }
+}
+
+fn panel_info(node: &Node, autorun: &[String], shell: &str) -> Option<PanelInfo> {
+    let Node::Panel { cwd, command } = node else { return None };
+    let folder = match (cwd, home_dir()) {
+        (None, _) => "~".to_string(),
+        (Some(dir), _) if !Path::new(dir).is_dir() => format!("{dir} (klasör yok)"),
+        (Some(dir), Some(home)) => match dir.strip_prefix(&home) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+            _ => dir.clone(),
+        },
+        (Some(dir), None) => dir.clone(),
+    };
+    let command = command.as_ref().map(|args| {
+        let input = panel_input(cwd.as_deref(), args, autorun, shell);
+        let line = input.trim_end_matches('\n').to_string();
+        let quoted = args.first().map(|arg| shell_quote(arg)).unwrap_or_default();
+        PanelCommand {
+            program: program_name(args).to_string(),
+            rest: line.strip_prefix(&quoted).unwrap_or_default().trim_start().to_string(),
+            starts_itself: input.ends_with('\n'),
+            line,
+        }
+    });
+    Some(PanelInfo { folder, command })
+}
+
+// Önizleme kartlarının görünümü; paneller terminalin renklerini kullanır.
+pub fn preview_css(
+    background: &gdk::RGBA,
+    foreground: &gdk::RGBA,
+    accent: &gdk::RGBA,
+    automatic: &gdk::RGBA,
+    waiting: &gdk::RGBA,
+) -> String {
+    let mut background = *background;
+    background.set_alpha(1.0);
+    format!(
+        ".session-card {{ padding: 8px; border-radius: 12px; border: 1px solid alpha(currentColor, 0.12);\
+           background-color: alpha(currentColor, 0.05); }}\
+         .session-card.active {{ border-color: {accent}; }}\
+         .session-card-title {{ font-weight: bold; }}\
+         .session-badge {{ padding: 1px 8px; border-radius: 9px; font-size: 0.8em; font-weight: bold; }}\
+         .session-badge.active {{ color: {accent}; background-color: alpha({accent}, 0.18); }}\
+         .session-badge.automatic {{ color: {automatic}; background-color: alpha({automatic}, 0.18); }}\
+         .session-badge.waiting {{ color: {waiting}; background-color: alpha({waiting}, 0.18); }}\
+         .session-tile {{ margin: 2px; border-radius: 8px; background-color: {background}; color: {foreground}; }}\
+         .session-tile.filled {{ padding: 4px 10px; }}\
+         .session-tile-command {{ font-family: monospace; font-size: 0.95em; }}\
+         .session-tile-folder {{ font-size: 0.85em; }}\
+         .session-faded {{ opacity: 0.65; }}"
+    )
+}
+
+fn preview_label(text: &str, classes: &[&str]) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.set_xalign(0.0);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    for class in classes {
+        label.add_css_class(class);
+    }
+    label
+}
+
+fn preview_badge(text: &str, class: &str) -> gtk::Label {
+    let badge = gtk::Label::new(Some(text));
+    badge.add_css_class("session-badge");
+    badge.add_css_class(class);
+    badge.set_valign(gtk::Align::Center);
+    badge
+}
+
+// Tek panelin kutusu. `size` sütun ve satır sayısıdır. Küçük kutuya sığmayan yazı
+// bütün sütunları büyütür; bu yüzden yer azaldıkça ayrıntı atılır, ipucunda kalır.
+fn preview_tile(info: &PanelInfo, size: Rect) -> gtk::Box {
+    let tile = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    tile.add_css_class("session-tile");
+    tile.set_overflow(gtk::Overflow::Hidden);
+    tile.set_tooltip_text(Some(&match &info.command {
+        Some(command) => format!("{}\n{}\n{}", info.folder, command.line, command.badge(true)),
+        None => info.folder.clone(),
+    }));
+    if size.width < 12.0 || size.height < 11.0 {
+        return tile;
+    }
+    tile.add_css_class("filled");
+    let wide = size.width >= 45.0;
+    let two_lines = size.height >= 18.0;
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content.set_vexpand(true);
+    content.set_valign(gtk::Align::Center);
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let title = preview_label("", &["session-tile-command"]);
+    title.set_hexpand(true);
+    title.set_max_width_chars(1);
+    match &info.command {
+        Some(command) => title.set_markup(&format!(
+            "<b>{}</b> <span alpha=\"65%\">{}</span>",
+            glib::markup_escape_text(&command.program),
+            glib::markup_escape_text(&command.rest),
+        )),
+        None => {
+            title.set_text("Boş kabuk");
+            title.add_css_class("session-faded");
+        }
+    }
+    top.append(&title);
+    let folder = preview_label(&info.folder, &["session-tile-folder", "session-faded"]);
+    if !two_lines && wide {
+        folder.set_max_width_chars(28);
+        top.append(&folder);
+    }
+    if let Some(command) = info.command.as_ref().filter(|_| size.width >= 20.0) {
+        let class = if command.starts_itself { "automatic" } else { "waiting" };
+        top.append(&preview_badge(command.badge(wide), class));
+    }
+    content.append(&top);
+    if two_lines {
+        folder.set_max_width_chars(1);
+        content.append(&folder);
+    }
+    tile.append(&content);
+    tile
+}
+
+fn render_preview(container: &gtk::Box, session: Option<&Session>, config: &Config) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+    let Some(session) = session else { return };
+    for (index, tab) in session.tabs.iter().enumerate() {
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        card.add_css_class("session-card");
+        card.set_vexpand(true);
+
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        header.set_margin_start(4);
+        header.set_margin_end(4);
+        let title = tab.title.clone().unwrap_or_else(|| format!("Sekme {}", index + 1));
+        header.append(&preview_label(&title, &["session-card-title"]));
+        if index == session.active_tab as usize {
+            card.add_css_class("active");
+            header.append(&preview_badge("Etkin", "active"));
+        }
+        let count = preview_label(
+            &format!("{} panel", tab.root.panel_count()),
+            &["session-tile-folder", "session-faded"],
+        );
+        count.set_hexpand(true);
+        count.set_halign(gtk::Align::End);
+        header.append(&count);
+        card.append(&header);
+
+        let area = Rect { x: 0.0, y: 0.0, width: PREVIEW_COLUMNS, height: PREVIEW_ROWS };
+        let mut panels = Vec::new();
+        panel_rects(&tab.root, area, &mut panels);
+        let grid = gtk::Grid::new();
+        grid.set_column_homogeneous(true);
+        grid.set_row_homogeneous(true);
+        grid.set_hexpand(true);
+        grid.set_vexpand(true);
+        grid.set_size_request(-1, PREVIEW_TAB_HEIGHT);
+        for (panel, rect) in panels {
+            let Some(info) = panel_info(panel, &config.session_autorun, &config.shell) else { continue };
+            let span = |size: f64| (size as i32).max(1);
+            grid.attach(
+                &preview_tile(&info, rect),
+                rect.x as i32,
+                rect.y as i32,
+                span(rect.width),
+                span(rect.height),
+            );
+        }
+        card.append(&grid);
+        container.append(&card);
+    }
+}
+
 // ── Oturum paneli ──────────────────────────────────────────────────────────
 
 struct Entry {
@@ -587,8 +829,8 @@ fn populate_list(list_box: &gtk::ListBox, entries: &[Entry]) {
         list_box.remove(&row);
     }
     for entry in entries {
-        let label = gtk::Label::new(Some(&entry.title));
-        label.set_xalign(0.0);
+        let label = preview_label(&entry.title, &[]);
+        label.set_tooltip_text(Some(&entry.title));
         label.set_margin_top(6);
         label.set_margin_bottom(6);
         label.set_margin_start(8);
@@ -644,20 +886,70 @@ pub fn show_session_manager_dialog(
     let scrolled = gtk::ScrolledWindow::new();
     scrolled.set_child(Some(&list_box));
     scrolled.set_vexpand(true);
+    scrolled.set_hexpand(true);
     scrolled.set_min_content_height(200);
-    content.append(&scrolled);
+    let main_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    main_box.append(&scrolled);
+    content.append(&main_box);
     populate_list(&list_box, &entries.borrow());
+
+    let preview = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    let preview_scrolled = gtk::ScrolledWindow::new();
+    preview_scrolled.set_child(Some(&preview));
+    // Dört sekme kaydırmadan sığar; pencere bu en küçük boyuta göre büyür.
+    preview_scrolled.set_min_content_width(560);
+    preview_scrolled.set_min_content_height(520);
+    preview_scrolled.set_hexpand(true);
+    preview_scrolled.set_visible(false);
+    main_box.append(&preview_scrolled);
 
     let btn_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     btn_box.set_margin_top(4);
     btn_box.set_halign(gtk::Align::End);
+    let preview_btn = gtk::ToggleButton::with_label("Preview");
     let restore_btn = gtk::Button::with_label("Restore");
     let delete_btn = gtk::Button::with_label("Delete");
     let close_btn = gtk::Button::with_label("Close");
+    btn_box.append(&preview_btn);
     btn_box.append(&restore_btn);
     btn_box.append(&delete_btn);
     btn_box.append(&close_btn);
     content.append(&btn_box);
+
+    let update_preview = {
+        let list_box = list_box.clone();
+        let entries = entries.clone();
+        let config = config.clone();
+        let preview_btn = preview_btn.clone();
+        Rc::new(move || {
+            if !preview_btn.is_active() {
+                return;
+            }
+            let entries = entries.borrow();
+            let entry = list_box.selected_row().and_then(|row| entries.get(row.index() as usize));
+            render_preview(&preview, entry.map(|entry| &entry.session), &config.borrow());
+        })
+    };
+    {
+        let update_preview = update_preview.clone();
+        let dialog = dialog.clone();
+        let size_before = Cell::new(dialog.default_size());
+        preview_btn.connect_toggled(move |button| {
+            let open = button.is_active();
+            if open {
+                size_before.set(dialog.default_size());
+            }
+            scrolled.set_hexpand(!open);
+            scrolled.set_size_request(if open { 340 } else { -1 }, -1);
+            preview_scrolled.set_visible(open);
+            if !open {
+                let (width, height) = size_before.get();
+                dialog.set_default_size(width, height);
+            }
+            update_preview();
+        });
+    }
+    list_box.connect_row_selected(move |_, _| update_preview());
 
     // Listeyi diskten tazeler; hata varsa gösterir.
     let refresh = {
@@ -668,8 +960,9 @@ pub fn show_session_manager_dialog(
         Rc::new(move |result: Result<(), String>| {
             match result.and_then(|()| load_entries(&path)) {
                 Ok(loaded) => {
-                    populate_list(&list_box, &loaded);
+                    // Önizleme seçim değişince entries'i okur; önce o güncellensin.
                     *entries.borrow_mut() = loaded;
+                    populate_list(&list_box, &entries.borrow());
                 }
                 Err(err) => crate::show_error_dialog(dialog.upcast_ref(), &format!("Oturum kaydedilemedi: {err}")),
             }
@@ -753,11 +1046,17 @@ pub fn show_session_manager_dialog(
         delete_btn.connect_clicked(move |_| delete_selected());
     }
     {
-        // Yalnız listede; ad kutusunda Delete metin siler
+        // Yalnız listede; ad kutusunda Delete metin siler, Space boşluk yazar
         let ctrl = gtk::EventControllerKey::new();
+        // Space'i listenin kendi kısayolundan önce yakala
+        ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
         ctrl.connect_key_pressed(move |_, key, _, _| {
             if key == gdk::Key::Delete {
                 delete_selected();
+                return glib::Propagation::Stop;
+            }
+            if key == gdk::Key::space {
+                preview_btn.set_active(!preview_btn.is_active());
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -883,6 +1182,39 @@ mod tests {
                 assert_eq!(String::from_utf8_lossy(&output.stdout), sample, "{shell}: {script}");
             }
         }
+    }
+
+    #[test]
+    fn preview_places_panels_by_ratio() {
+        let session = sample();
+        let mut panels = Vec::new();
+        let area = Rect { x: 0.0, y: 0.0, width: 100.0, height: 50.0 };
+        panel_rects(&session.tabs[1].root, area, &mut panels);
+        let rects: Vec<Rect> = panels.iter().map(|(_, rect)| *rect).collect();
+        assert_eq!(
+            rects,
+            vec![
+                Rect { x: 0.0, y: 0.0, width: 30.0, height: 50.0 },
+                Rect { x: 30.0, y: 0.0, width: 70.0, height: 35.0 },
+                Rect { x: 30.0, y: 35.0, width: 70.0, height: 15.0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_marks_commands_that_start_by_themselves() {
+        let info = |node: &Node| panel_info(node, &args("claude htop"), "/bin/zsh").unwrap();
+        let check = |cwd: &str, command: &str| {
+            let command = info(&panel(cwd, Some(command))).command.unwrap();
+            (command.program, command.rest, command.starts_itself)
+        };
+        let expected = |program: &str, rest: &str, starts| (program.to_string(), rest.to_string(), starts);
+        assert_eq!(check("/tmp", "htop"), expected("htop", "", true));
+        assert_eq!(check("/tmp", "/usr/bin/make -j 4"), expected("make", "-j 4", false));
+        assert_eq!(check("/tmp", "claude"), expected("claude", "--continue", true));
+        assert_eq!(check("/yok-boyle", "htop"), expected("htop", "", false));
+        assert_eq!(info(&panel("/yok-boyle", None)).folder, "/yok-boyle (klasör yok)");
+        assert_eq!(info(&panel(&home_dir().unwrap(), None)).folder, "~");
     }
 
     #[test]

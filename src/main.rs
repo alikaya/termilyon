@@ -1448,6 +1448,16 @@ fn apply_tab_styles(
     // GTK 4.24+ ext-background-effect protokolüne kaydolur; blur alanı bildirilmezse
     // Hyprland pencerede blur'u kapatır. GTK alanı yalnız yarıçap >= 20px ise bildirir.
     css.push_str("window { backdrop-filter: blur(20px); }");
+    let palette = |index: usize, fallback: &str| {
+        theme.map(|theme| theme.palette[index].clone()).unwrap_or_else(|| rgba(fallback))
+    };
+    css.push_str(&session::preview_css(
+        &background,
+        &base_fg,
+        &palette(4, "#89B4FA"),
+        &palette(2, "#A6E3A1"),
+        &palette(3, "#F9E2AF"),
+    ));
     css.push_str(&format!(
         ".terminal-tabs tab label, .terminal-tabs tab button {{ color: {}; }}",
         inactive_fg.to_str()

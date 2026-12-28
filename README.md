@@ -162,6 +162,7 @@ Defaults (all can be changed via config):
 The session manager saves the tabs, split layout, tab names, working directories and running commands of the window under a name, and restores them later. Saving under an existing name updates it.
 
 - Restored tabs are added to the current window. A window holding only one idle shell in the home directory is replaced.
+- `Space` or the Preview button shows the selected session's tabs and panels to scale, with each folder and command. `▶ otomatik` starts by itself, `⏎ Enter bekler` waits for `Enter`.
 - Programs in `session_autorun` start by themselves; any other command is typed at the prompt and waits for `Enter`. `ssh` with a remote command and `claude` with a prompt also wait. `claude` continues the latest conversation of the directory.
 - Programs are started again, not resumed: unsaved work and scrollback are not restored.
 - Each window is also saved automatically while it is open and when it closes (`session_autosave = false` turns this off). The last 5 closed windows are listed as "Son oturum".
