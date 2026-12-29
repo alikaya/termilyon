@@ -1,29 +1,32 @@
 # Termilyon
 
-Termilyon is a GTK4 + VTE based terminal emulator for Linux. It supports tabs, splits, configurable keybindings, and theme files loaded from TOML.
+Termilyon is a fast, ultra-low-RAM terminal emulator for **Linux** (GTK4 + VTE4) and **macOS** (native AppKit + CoreText + single-draw-call Metal 120Hz renderer, `~12–19 MB` physical footprint). It features animated Safari-style autohide capsule tabs, interactive drag-to-tile splits, dynamic task titlebar icons, runtime IPC CLI control, and automatic AI CLI chat session resumption.
 
 ## Demo
 
-**Tabs and panels** — split, rename, move between panels and move a panel to another tab.
+**Tabs, splits, and drag-to-tile** — split panes, resize dividers, drag proximity dashes into frosted circles to rearrange layouts, and reveal the autohide overlay tab bar.
 
-![Splitting panels, renaming a tab and moving a panel to another tab](docs/panels.gif)
+![Splitting panels, resizing dividers, dragging tiles and revealing the autohide tab bar](docs/panels.gif)
 
-**Sessions** — save a window, preview it and restore its tabs, panels, folders and programs.
+**Workspaces, tab swipes, and undo** — switch tabs with 120Hz horizontal swipe animations, middle-click to shut down tabs or individual group sub-panes, and restore closed tabs from memory with `Ctrl+Shift+Z`.
 
-![Saving a session, closing the window, previewing and restoring it](docs/sessions.gif)
+![Switching tabs smoothly, middle-click closing and restoring with Ctrl+Shift+Z](docs/sessions.gif)
 
-**SSH and password managers** — connect to a saved server and send a stored password to the terminal.
+**Live CLI workflows and dynamic titlebar** — automatic foreground task detection with live task names and colored icons in the titlebar, plus SSH, Git, and AI CLI session support.
 
-![Connecting to a server and sending the key passphrase from the password manager](docs/ssh.gif)
+![Dynamic titlebar task icons and live CLI workflows](docs/ssh.gif)
 
 ## Features
 
-- Tabs with close buttons
-- Vertical and horizontal splits
-- Custom keybindings
-- Theme files (TOML)
-- Scrollback configuration
-- Configurable shell and fonts
+- **Dual native backends:** GTK4 + VTE4 on Linux (borderless Hyprland default) and native AppKit + Metal 120Hz on macOS (`~630 KB` binary, zero third-party `.dylib`s)
+- **Autohide overlay tab bar:** Appears on bottom-32px hover or tab-switching hotkeys with cubic-bezier slide animations and zero terminal reflow
+- **Safari-style capsule tabs & Group Tabs:** Full-width tabs, 8 custom tab colors, inline centered renaming, and grouped split capsules
+- **Interactive tiling:** Resizable edge-fading split dividers, 96px proximity drag dashes, 50% drop previews, bottom-right trashcan drop target, tear-off windows, and cross-window merging
+- **Middle-click shutdown & `Ctrl+Shift+Z` undo:** Middle-click kills the targeted sub-pane inside a focused group or the whole tab/group when unfocused; closed tabs stay in memory until window restart
+- **Dynamic titlebar:** Shows the focused tab's live task name and task-specific icon
+- **Runtime IPC CLI:** Control tabs and splits live via `termilyon tab`, `termilyon split`, `termilyon rename`, `termilyon send`, and `termilyon close`
+- **AI CLI chat resumption:** Automatically resumes the exact open conversation across relaunches and `Ctrl+Shift+Z` restores for `agy`, `claude`, `codex`, `opencode`, `gemini`, `aider`, `amp`, `goose`, `qwen`, `kimi`, `droid`, `cursor-agent`, `cline`, `crush`, and `pi`
+- **Configurable keybindings & TOML themes**
 
 ## Requirements
 
@@ -146,7 +149,17 @@ SSH tab color:
 
 ## CLI
 
-Override theme file for this run:
+Runtime IPC commands (controls the running Termilyon window over a Unix domain socket):
+
+```sh
+termilyon tab "Build" --color blue --cwd ~/project
+termilyon split right --name "Logs" --cmd "cargo watch -x test"
+termilyon rename "API Server" --color green
+termilyon send 0 "git status"
+termilyon close 0
+```
+
+Override theme file on Linux:
 
 ```sh
 cargo run -- --theme-file /path/to/theme.toml
@@ -154,7 +167,17 @@ cargo run -- --theme-file /path/to/theme.toml
 
 ## Keybindings
 
-Defaults (all can be changed via config):
+**macOS defaults:**
+
+- `Cmd+T`: new tab (auto-shows tab bar)
+- `Cmd+W`: close focused pane / tab
+- `Cmd+D` / `Cmd+Shift+D`: split horizontal / vertical
+- `Cmd+1..9`, `Cmd+Shift+[/]`, `Ctrl+Tab`, `Ctrl+Shift+Tab`: switch tabs with horizontal swipe + tab bar peek
+- `Ctrl+Shift+Z`: reopen most recently closed tab or group sub-pane from memory
+- `Alt+Left/Right/Up/Down`: move focus between splits
+- Middle-click tab / focused group sub-pane: shut down tab or targeted sub-pane
+
+**Linux defaults** (all configurable via `config.toml`):
 
 - `Ctrl+Shift+T`: new tab
 - `Ctrl+Shift+W`: close tab
