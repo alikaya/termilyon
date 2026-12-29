@@ -153,30 +153,15 @@ fn terminal_processes(terminal: &Terminal) -> Option<(i32, i32)> {
 }
 
 fn process_cwd(pid: i32) -> Option<String> {
-    let dir = fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
-    if !dir.is_dir() {
-        return None;
-    }
-    dir.into_os_string().into_string().ok()
+    crate::platform::process_cwd(pid)
 }
 
 fn process_command(pid: i32) -> Option<Vec<String>> {
-    parse_cmdline(&fs::read(format!("/proc/{pid}/cmdline")).ok()?)
+    crate::platform::process_command_for_resume(pid)
 }
 
-fn parse_cmdline(raw: &[u8]) -> Option<Vec<String>> {
-    let text = std::str::from_utf8(raw).ok()?;
-    let text = text.strip_suffix('\0').unwrap_or(text);
-    if text.is_empty() {
-        return None;
-    }
-    let args: Vec<String> = text.split('\0').map(str::to_string).collect();
-    // Kontrol karakteri terminale yazılınca tuş basımı gibi işlenir; böyle komutu saklama.
-    if args.iter().any(|arg| arg.chars().any(char::is_control)) {
-        return None;
-    }
-    Some(args)
-}
+#[cfg(test)]
+use crate::platform::parse_cmdline;
 
 // ── Komutun yeniden başlatılması ───────────────────────────────────────────
 
@@ -470,11 +455,9 @@ fn update_sessions(path: &Path, change: impl FnOnce(&mut Vec<Session>)) -> Resul
 
 // ── Otomatik kayıt ─────────────────────────────────────────────────────────
 
-// /proc/<pid>/stat içindeki başlangıç anı; pid yeniden kullanılsa bile süreci ayırt eder.
+// Sürecin başlangıç zamanı; pid yeniden kullanılsa bile süreci ayırt eder.
 fn process_start_time(pid: u32) -> Option<String> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, fields) = stat.rsplit_once(')')?;
-    fields.split_whitespace().nth(19).map(str::to_string)
+    crate::platform::process_start_time(pid)
 }
 
 fn autosave_path() -> Option<PathBuf> {
