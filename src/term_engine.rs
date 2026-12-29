@@ -115,6 +115,7 @@ pub struct TermGrid {
     scroll_bottom: usize,
     wrap_pending: bool,
     auto_wrap: bool,
+    insert_mode: bool,
     last_char: char,
     saved_cursor: SavedCursor,
     alt_saved_cells: Vec<Cell>,
@@ -155,6 +156,7 @@ impl TermGrid {
             scroll_bottom: rows - 1,
             wrap_pending: false,
             auto_wrap: true,
+            insert_mode: false,
             last_char: ' ',
             saved_cursor: SavedCursor {
                 row: 0,
@@ -205,6 +207,7 @@ impl TermGrid {
         self.scroll_bottom = self.rows.saturating_sub(1);
         self.wrap_pending = false;
         self.auto_wrap = true;
+        self.insert_mode = false;
         self.last_char = ' ';
         self.selection = None;
         self.cells.fill(Cell::default());
@@ -634,6 +637,13 @@ impl Perform for TermGrid {
             }
         }
         let idx = self.cur_row * self.cols + self.cur_col;
+        if self.insert_mode {
+            let shift = if wide { 2 } else { 1 };
+            let row_start = self.cur_row * self.cols;
+            for c in (self.cur_col + shift..self.cols).rev() {
+                self.cells[row_start + c] = self.cells[row_start + c - shift];
+            }
+        }
         if idx < self.cells.len() {
             self.cells[idx] = Cell {
                 ch: c as u32,
@@ -789,6 +799,24 @@ impl Perform for TermGrid {
                 self.wrap_pending = false;
                 self.cur_row = p(0, 1).saturating_sub(1).min(self.rows - 1);
             }
+            'I' if is_plain => {
+                // CHT: Cursor Forward Tabulation n stops
+                self.wrap_pending = false;
+                let n = p(0, 1);
+                let next_tab = ((self.cur_col / 8) + n) * 8;
+                self.cur_col = next_tab.min(self.cols - 1);
+            }
+            'Z' if is_plain => {
+                // CBT: Cursor Backward Tabulation n stops
+                self.wrap_pending = false;
+                let n = p(0, 1);
+                let col = if self.cur_col % 8 == 0 {
+                    self.cur_col.saturating_sub(n * 8)
+                } else {
+                    (self.cur_col / 8).saturating_sub(n - 1) * 8
+                };
+                self.cur_col = col;
+            }
             'b' if is_plain => {
                 // REP: Repeat preceding graphic character n times
                 let n = p(0, 1).min(self.cols * self.rows);
@@ -907,6 +935,20 @@ impl Perform for TermGrid {
                     self.pending_responses.extend_from_slice(resp.as_bytes());
                 } else if p0(0) == 5 {
                     self.pending_responses.extend_from_slice(b"\x1b[0n");
+                }
+            }
+            'h' if is_plain => {
+                for sub in params.iter() {
+                    if sub.first().copied().unwrap_or(0) == 4 {
+                        self.insert_mode = true; // IRM: Insert Mode
+                    }
+                }
+            }
+            'l' if is_plain => {
+                for sub in params.iter() {
+                    if sub.first().copied().unwrap_or(0) == 4 {
+                        self.insert_mode = false; // IRM: Replace Mode
+                    }
                 }
             }
             'h' if is_priv => {
@@ -1277,5 +1319,25 @@ mod tests {
         }
         assert_eq!(g.cells[0].ch, 'M' as u32);
         assert_eq!(g.cells[3].ch, 'N' as u32);
+    }
+
+    #[test]
+    fn grid_supports_irm_and_cbt_cht() {
+        let mut g = TermGrid::new(20, 2, 10);
+        let mut p = Parser::new();
+        // Write "AC", move left 1, enable IRM (\x1b[4h), write "B", disable IRM (\x1b[4l) -> "ABC"
+        for &b in b"AC\x1b[D\x1b[4hB\x1b[4l" {
+            p.advance(&mut g, b);
+        }
+        assert_eq!(g.cells[0].ch, 'A' as u32);
+        assert_eq!(g.cells[1].ch, 'B' as u32);
+        assert_eq!(g.cells[2].ch, 'C' as u32);
+
+        // CHT forward 1 tab stop -> col 8; CBT back 1 tab stop -> col 0
+        for &b in b"\x1b[IX\x1b[2ZY" {
+            p.advance(&mut g, b);
+        }
+        assert_eq!(g.cells[8].ch, 'X' as u32);
+        assert_eq!(g.cells[0].ch, 'Y' as u32);
     }
 }
