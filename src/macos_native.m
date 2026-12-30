@@ -1670,6 +1670,11 @@ void tm_show_context_menu(uint32_t win_id, uint32_t pane_id, double x, double y,
     [menu addItem:make_menu_item(@"Pane Info…", @"info.circle", 11, YES)];
 
     [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItem:make_menu_item(@"Sessions…", @"rectangle.stack", 16, YES)];
+    [menu addItem:make_menu_item(@"SSH Servers…", @"network", 17, YES)];
+    [menu addItem:make_menu_item(@"Passwords…", @"key.fill", 18, YES)];
+
+    [menu addItem:[NSMenuItem separatorItem]];
     [menu addItem:make_menu_item(@"New Tab", @"plus", 12, YES)];
     [menu addItem:make_menu_item(@"Rename Tab…", @"pencil", 13, YES)];
     if (in_split) {
@@ -2445,6 +2450,445 @@ void tm_show_manager_panel(uint32_t win_id, int32_t mode, const uint8_t *items_p
         ctrl.panel = panel;
         g_manager_ctrl = ctrl;
         [ctrl rebuildRows:tsv];
+        [panel makeKeyAndOrderFront:nil];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Lazy Dark-Glass Session Manager NSPanel with Visual To-Scale Split Preview
+// Format of `payload`:
+//   S\t<id>\t<name>\t<summary>\t<is_autosave(0|1)>
+//   T\t<tab_idx>\t<is_active(0|1)>\t<tab_title>
+//   P\t<rx>\t<ry>\t<rw>\t<rh>\t<folder>\t<cmd>\t<is_auto(0|1)>
+// Actions emitted via tm_on_manager_action:
+//   21 = Save current window as session (a = name)
+//   22 = Restore selected session (a = id)
+//   23 = Delete selected session (a = id)
+// -----------------------------------------------------------------------------
+
+@interface TmSessionTileModel : NSObject
+@property (nonatomic, assign) double rx, ry, rw, rh;
+@property (nonatomic, copy) NSString *folder;
+@property (nonatomic, copy) NSString *cmd;
+@property (nonatomic, assign) BOOL isAuto;
+@end
+@implementation TmSessionTileModel @end
+
+@interface TmSessionTabModel : NSObject
+@property (nonatomic, assign) BOOL isActive;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, strong) NSMutableArray<TmSessionTileModel *> *tiles;
+@end
+@implementation TmSessionTabModel @end
+
+@interface TmSessionEntryModel : NSObject
+@property (nonatomic, copy) NSString *entryId;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, copy) NSString *summary;
+@property (nonatomic, assign) BOOL isAutosave;
+@property (nonatomic, strong) NSMutableArray<TmSessionTabModel *> *tabs;
+@end
+@implementation TmSessionEntryModel @end
+
+@interface TmSessionPreviewView : NSView
+@property (nonatomic, strong) TmSessionEntryModel *entry;
+@end
+
+@implementation TmSessionPreviewView
+- (BOOL)isFlipped { return YES; }
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    if (!ctx) return;
+
+    NSRect b = self.bounds;
+    [[NSColor colorWithSRGBRed:16.0/255.0 green:18.0/255.0 blue:21.0/255.0 alpha:0.85] setFill];
+    NSBezierPath *bgPath = [NSBezierPath bezierPathWithRoundedRect:b xRadius:10.0 yRadius:10.0];
+    [bgPath fill];
+    [[NSColor colorWithWhite:1.0 alpha:0.08] setStroke];
+    [bgPath stroke];
+
+    if (!self.entry || self.entry.tabs.count == 0) {
+        NSDictionary *attrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName: [NSColor colorWithWhite:0.50 alpha:1.0],
+        };
+        NSString *msg = @"Select a saved session to preview its tabs, splits, folders, and commands.";
+        NSSize sz = [msg sizeWithAttributes:attrs];
+        [msg drawInRect:NSMakeRect(16, (b.size.height - sz.height) * 0.5, b.size.width - 32, sz.height + 20) withAttributes:attrs];
+        return;
+    }
+
+    NSDictionary *hdrAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.94 alpha:1.0],
+    };
+    NSDictionary *subAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.58 alpha:1.0],
+    };
+    NSDictionary *tabAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.86 alpha:1.0],
+    };
+    NSDictionary *folderAttrs = @{
+        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.88 alpha:1.0],
+    };
+    NSDictionary *cmdAttrs = @{
+        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:10.0 weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.45 green:0.78 blue:1.0 alpha:0.95],
+    };
+
+    [self.entry.name drawAtPoint:NSMakePoint(14, 10) withAttributes:hdrAttrs];
+    [self.entry.summary drawAtPoint:NSMakePoint(14, 28) withAttributes:subAttrs];
+
+    CGFloat y = 50.0;
+    CGFloat cardW = b.size.width - 28.0;
+    NSUInteger nTabs = self.entry.tabs.count;
+    CGFloat availH = b.size.height - y - 12.0;
+    CGFloat cardH = fmin(118.0, fmax(68.0, (availH - (nTabs - 1) * 8.0) / (CGFloat)nTabs));
+
+    for (NSUInteger ti = 0; ti < nTabs; ti++) {
+        TmSessionTabModel *tab = self.entry.tabs[ti];
+        if (y + cardH > b.size.height - 6.0) break;
+
+        NSRect cardR = NSMakeRect(14, y, cardW, cardH);
+        NSBezierPath *cp = [NSBezierPath bezierPathWithRoundedRect:cardR xRadius:8.0 yRadius:8.0];
+        [[NSColor colorWithWhite:1.0 alpha:0.045] setFill];
+        [cp fill];
+        if (tab.isActive) {
+            [[NSColor colorWithSRGBRed:10.0/255.0 green:132.0/255.0 blue:255.0/255.0 alpha:0.85] setStroke];
+            [cp setLineWidth:1.4];
+        } else {
+            [[NSColor colorWithWhite:1.0 alpha:0.10] setStroke];
+            [cp setLineWidth:1.0];
+        }
+        [cp stroke];
+
+        NSString *tLbl = tab.title.length > 0 ? tab.title : [NSString stringWithFormat:@"Tab %lu", (unsigned long)(ti + 1)];
+        [tLbl drawAtPoint:NSMakePoint(cardR.origin.x + 8, cardR.origin.y + 4) withAttributes:tabAttrs];
+        if (tab.isActive) {
+            NSDictionary *actAttrs = @{
+                NSFontAttributeName: [NSFont systemFontOfSize:9.5 weight:NSFontWeightSemibold],
+                NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:10.0/255.0 green:132.0/255.0 blue:255.0/255.0 alpha:1.0],
+            };
+            [@"Active" drawAtPoint:NSMakePoint(NSMaxX(cardR) - 42, cardR.origin.y + 5) withAttributes:actAttrs];
+        }
+
+        NSRect area = NSMakeRect(cardR.origin.x + 6, cardR.origin.y + 22, cardR.size.width - 12, cardR.size.height - 28);
+        for (TmSessionTileModel *tile in tab.tiles) {
+            NSRect tr = NSMakeRect(
+                area.origin.x + tile.rx * area.size.width + 2,
+                area.origin.y + tile.ry * area.size.height + 2,
+                fmax(24.0, tile.rw * area.size.width - 4),
+                fmax(20.0, tile.rh * area.size.height - 4)
+            );
+            NSBezierPath *tp = [NSBezierPath bezierPathWithRoundedRect:tr xRadius:5.0 yRadius:5.0];
+            [[NSColor colorWithSRGBRed:16.0/255.0 green:18.0/255.0 blue:21.0/255.0 alpha:0.96] setFill];
+            [tp fill];
+            [[NSColor colorWithWhite:1.0 alpha:0.12] setStroke];
+            [tp setLineWidth:0.8];
+            [tp stroke];
+
+            NSString *fld = tile.folder.length > 0 ? tile.folder : @"~";
+            [fld drawInRect:NSMakeRect(tr.origin.x + 6, tr.origin.y + 4, tr.size.width - 12, 14) withAttributes:folderAttrs];
+
+            if (tile.cmd.length > 0 && tr.size.height >= 34) {
+                [tile.cmd drawInRect:NSMakeRect(tr.origin.x + 6, tr.origin.y + 19, tr.size.width - 12, 13) withAttributes:cmdAttrs];
+                if (tr.size.height >= 48) {
+                    NSString *badge = tile.isAuto ? @"auto" : @"waits for Enter";
+                    NSColor *bc = tile.isAuto
+                        ? [NSColor colorWithSRGBRed:48.0/255.0 green:209.0/255.0 blue:88.0/255.0 alpha:1.0]
+                        : [NSColor colorWithSRGBRed:255.0/255.0 green:159.0/255.0 blue:10.0/255.0 alpha:1.0];
+                    NSDictionary *bAttrs = @{
+                        NSFontAttributeName: [NSFont systemFontOfSize:9.0 weight:NSFontWeightSemibold],
+                        NSForegroundColorAttributeName: bc,
+                    };
+                    NSSize bsz = [badge sizeWithAttributes:bAttrs];
+                    NSRect br = NSMakeRect(tr.origin.x + 6, NSMaxY(tr) - 16, fmin(bsz.width + 10, tr.size.width - 12), 13);
+                    [[bc colorWithAlphaComponent:0.16] setFill];
+                    [[NSBezierPath bezierPathWithRoundedRect:br xRadius:6.0 yRadius:6.0] fill];
+                    [badge drawAtPoint:NSMakePoint(br.origin.x + 5, br.origin.y + 1) withAttributes:bAttrs];
+                }
+            }
+        }
+        y += cardH + 8.0;
+    }
+}
+@end
+
+@interface TmSessionManagerController : NSObject <NSWindowDelegate>
+@property (nonatomic, strong) TmManagerPanel *panel;
+@property (nonatomic, assign) uint32_t winId;
+@property (nonatomic, strong) NSView *listContainer;
+@property (nonatomic, strong) TmSessionPreviewView *previewView;
+@property (nonatomic, strong) NSTextField *nameField;
+@property (nonatomic, strong) NSMutableArray<TmSessionEntryModel *> *entries;
+@property (nonatomic, assign) NSInteger selectedIdx;
+@end
+
+static TmSessionManagerController *g_session_ctrl = nil;
+
+@implementation TmSessionManagerController
+
+- (void)closePanel {
+    uint32_t wid = self.winId;
+    if (self.panel) {
+        [self.panel orderOut:nil];
+        [self.panel close];
+        self.panel = nil;
+    }
+    g_session_ctrl = nil;
+    NSWindow *parent = g_windows[@(wid)];
+    if (parent) [parent makeKeyAndOrderFront:nil];
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    uint32_t wid = self.winId;
+    self.panel = nil;
+    g_session_ctrl = nil;
+    NSWindow *parent = g_windows[@(wid)];
+    if (parent) [parent makeKeyAndOrderFront:nil];
+}
+
+- (void)parseAndReload:(NSString *)payload {
+    self.entries = [NSMutableArray array];
+    TmSessionEntryModel *curEntry = nil;
+    TmSessionTabModel *curTab = nil;
+    for (NSString *ln in [payload componentsSeparatedByString:@"\n"]) {
+        if (ln.length == 0) continue;
+        NSArray<NSString *> *p = [ln componentsSeparatedByString:@"\t"];
+        if (p.count == 0) continue;
+        NSString *tag = p[0];
+        if ([tag isEqualToString:@"S"] && p.count >= 5) {
+            curEntry = [[TmSessionEntryModel alloc] init];
+            curEntry.entryId = p[1];
+            curEntry.name = p[2];
+            curEntry.summary = p[3];
+            curEntry.isAutosave = [p[4] isEqualToString:@"1"];
+            curEntry.tabs = [NSMutableArray array];
+            [self.entries addObject:curEntry];
+            curTab = nil;
+        } else if ([tag isEqualToString:@"T"] && curEntry && p.count >= 4) {
+            curTab = [[TmSessionTabModel alloc] init];
+            curTab.isActive = [p[2] isEqualToString:@"1"];
+            curTab.title = p[3];
+            curTab.tiles = [NSMutableArray array];
+            [curEntry.tabs addObject:curTab];
+        } else if ([tag isEqualToString:@"P"] && curTab && p.count >= 8) {
+            TmSessionTileModel *tile = [[TmSessionTileModel alloc] init];
+            tile.rx = [p[1] doubleValue];
+            tile.ry = [p[2] doubleValue];
+            tile.rw = [p[3] doubleValue];
+            tile.rh = [p[4] doubleValue];
+            tile.folder = p[5];
+            tile.cmd = p[6];
+            tile.isAuto = [p[7] isEqualToString:@"1"];
+            [curTab.tiles addObject:tile];
+        }
+    }
+    if (self.entries.count == 0) {
+        self.selectedIdx = -1;
+    } else if (self.selectedIdx < 0 || self.selectedIdx >= (NSInteger)self.entries.count) {
+        self.selectedIdx = 0;
+    }
+    [self rebuildList];
+    [self syncPreview];
+}
+
+- (void)syncPreview {
+    if (self.selectedIdx >= 0 && self.selectedIdx < (NSInteger)self.entries.count) {
+        self.previewView.entry = self.entries[(NSUInteger)self.selectedIdx];
+    } else {
+        self.previewView.entry = nil;
+    }
+    [self.previewView setNeedsDisplay:YES];
+}
+
+- (void)rebuildList {
+    for (NSView *sub in [self.listContainer.subviews copy]) {
+        [sub removeFromSuperview];
+    }
+    CGFloat w = self.listContainer.bounds.size.width;
+    CGFloat rowH = 44.0;
+    CGFloat totalH = fmax(self.listContainer.superview.bounds.size.height, self.entries.count * rowH + 8.0);
+    self.listContainer.frame = NSMakeRect(0, 0, w, totalH);
+
+    if (self.entries.count == 0) {
+        NSTextField *lbl = [NSTextField labelWithString:@"No saved sessions yet."];
+        lbl.font = [NSFont systemFontOfSize:12.0];
+        lbl.textColor = [NSColor colorWithWhite:0.52 alpha:1.0];
+        lbl.alignment = NSTextAlignmentCenter;
+        lbl.frame = NSMakeRect(8, totalH - 80, w - 16, 20);
+        [self.listContainer addSubview:lbl];
+        return;
+    }
+
+    for (NSUInteger i = 0; i < self.entries.count; i++) {
+        TmSessionEntryModel *e = self.entries[i];
+        BOOL sel = ((NSInteger)i == self.selectedIdx);
+        CGFloat ry = totalH - (i + 1) * rowH - 4.0;
+
+        NSButton *btn = [[NSButton alloc] initWithFrame:NSMakeRect(6, ry, w - 12, rowH - 4.0)];
+        btn.title = @"";
+        btn.bordered = NO;
+        btn.wantsLayer = YES;
+        btn.layer.cornerRadius = 8.0;
+        btn.layer.backgroundColor = sel
+            ? [NSColor colorWithSRGBRed:10.0/255.0 green:132.0/255.0 blue:255.0/255.0 alpha:0.26].CGColor
+            : [NSColor colorWithWhite:1.0 alpha:0.04].CGColor;
+        btn.layer.borderWidth = 1.0;
+        btn.layer.borderColor = sel
+            ? [NSColor colorWithSRGBRed:10.0/255.0 green:132.0/255.0 blue:255.0/255.0 alpha:0.85].CGColor
+            : [NSColor colorWithWhite:1.0 alpha:0.07].CGColor;
+        btn.tag = (NSInteger)i;
+        btn.target = self;
+        btn.action = @selector(handleSelectRow:);
+
+        NSTextField *tLbl = [NSTextField labelWithString:e.name];
+        tLbl.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold];
+        tLbl.textColor = [NSColor colorWithWhite:0.94 alpha:1.0];
+        tLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        tLbl.frame = NSMakeRect(10, 5, w - 32, 16);
+        [btn addSubview:tLbl];
+
+        NSTextField *sLbl = [NSTextField labelWithString:e.summary];
+        sLbl.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular];
+        sLbl.textColor = [NSColor colorWithWhite:0.58 alpha:1.0];
+        sLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        sLbl.frame = NSMakeRect(10, 21, w - 32, 14);
+        [btn addSubview:sLbl];
+
+        [self.listContainer addSubview:btn];
+    }
+}
+
+- (void)handleSelectRow:(NSButton *)sender {
+    self.selectedIdx = sender.tag;
+    [self rebuildList];
+    [self syncPreview];
+}
+
+- (void)handleSave:(id)sender {
+    (void)sender;
+    NSString *nm = [self.nameField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (nm.length == 0) return;
+    self.nameField.stringValue = @"";
+    tm_emit_mgr(self.winId, 21, nm, @"", @"", @"");
+}
+
+- (void)handleRestore:(id)sender {
+    (void)sender;
+    if (self.selectedIdx < 0 || self.selectedIdx >= (NSInteger)self.entries.count) return;
+    NSString *eid = self.entries[(NSUInteger)self.selectedIdx].entryId;
+    uint32_t wid = self.winId;
+    [self closePanel];
+    tm_emit_mgr(wid, 22, eid, @"", @"", @"");
+}
+
+- (void)handleDelete:(id)sender {
+    (void)sender;
+    if (self.selectedIdx < 0 || self.selectedIdx >= (NSInteger)self.entries.count) return;
+    NSString *eid = self.entries[(NSUInteger)self.selectedIdx].entryId;
+    tm_emit_mgr(self.winId, 23, eid, @"", @"", @"");
+}
+
+@end
+
+void tm_show_session_manager_panel(uint32_t win_id, const uint8_t *payload_ptr, size_t payload_len) {
+    @autoreleasepool {
+        NSString *payload = (payload_ptr && payload_len > 0)
+            ? [[NSString alloc] initWithBytes:payload_ptr length:payload_len encoding:NSUTF8StringEncoding]
+            : @"";
+
+        if (g_session_ctrl && g_session_ctrl.panel && g_session_ctrl.winId == win_id) {
+            [g_session_ctrl parseAndReload:payload];
+            [g_session_ctrl.panel makeKeyAndOrderFront:nil];
+            return;
+        }
+        if (g_session_ctrl) [g_session_ctrl closePanel];
+
+        NSWindow *parent = g_windows[@(win_id)];
+        CGFloat pw = 690.0, ph = 420.0;
+        NSRect pf = parent ? [parent frame] : [[NSScreen mainScreen] visibleFrame];
+        NSRect rect = NSMakeRect(
+            round(pf.origin.x + (pf.size.width - pw) * 0.5),
+            round(pf.origin.y + (pf.size.height - ph) * 0.5),
+            pw, ph
+        );
+
+        TmSessionManagerController *ctrl = [[TmSessionManagerController alloc] init];
+        ctrl.winId = win_id;
+        ctrl.selectedIdx = 0;
+
+        TmManagerPanel *panel = [[TmManagerPanel alloc]
+            initWithContentRect:rect
+                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView)
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        panel.titlebarAppearsTransparent = YES;
+        panel.title = @"Sessions & Workspaces";
+        panel.backgroundColor = [NSColor colorWithSRGBRed:16.0/255.0 green:18.0/255.0 blue:21.0/255.0 alpha:0.96];
+        panel.floatingPanel = YES;
+        panel.releasedWhenClosed = NO;
+        panel.delegate = ctrl;
+        __weak TmSessionManagerController *wctrl = ctrl;
+        panel.onEscape = ^{ [wctrl closePanel]; };
+
+        NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, pw, ph)];
+        bg.material = NSVisualEffectMaterialHUDWindow;
+        bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        bg.state = NSVisualEffectStateActive;
+        panel.contentView = bg;
+
+        CGFloat formH = 54.0;
+        CGFloat listW = 240.0;
+        CGFloat bodyY = formH + 8.0;
+        CGFloat bodyH = ph - formH - 42.0;
+
+        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(8, bodyY, listW, bodyH)];
+        scroll.drawsBackground = NO;
+        scroll.hasVerticalScroller = YES;
+        NSView *doc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, listW, bodyH)];
+        scroll.documentView = doc;
+        [bg addSubview:scroll];
+        ctrl.listContainer = doc;
+
+        TmSessionPreviewView *pv = [[TmSessionPreviewView alloc] initWithFrame:NSMakeRect(listW + 18, bodyY, pw - listW - 30, bodyH)];
+        [bg addSubview:pv];
+        ctrl.previewView = pv;
+
+        NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(12, formH + 2, pw - 24, 1)];
+        sep.wantsLayer = YES;
+        sep.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.10].CGColor;
+        [bg addSubview:sep];
+
+        ctrl.nameField = tm_make_dark_field(NSMakeRect(14, 16, 220, 24), @"Session name (e.g. Dev Workspace)", NO);
+        NSButton *saveBtn = [NSButton buttonWithTitle:@"Save Current" target:ctrl action:@selector(handleSave:)];
+        saveBtn.bezelStyle = NSBezelStyleRounded;
+        saveBtn.frame = NSMakeRect(242, 16, 108, 24);
+
+        NSButton *delBtn = [NSButton buttonWithTitle:@"Delete" target:ctrl action:@selector(handleDelete:)];
+        delBtn.bezelStyle = NSBezelStyleRounded;
+        delBtn.frame = NSMakeRect(pw - 188, 16, 76, 24);
+
+        NSButton *resBtn = [NSButton buttonWithTitle:@"Restore" target:ctrl action:@selector(handleRestore:)];
+        resBtn.bezelStyle = NSBezelStyleRounded;
+        resBtn.keyEquivalent = @"\r";
+        resBtn.frame = NSMakeRect(pw - 104, 16, 90, 24);
+
+        [bg addSubview:ctrl.nameField];
+        [bg addSubview:saveBtn];
+        [bg addSubview:delBtn];
+        [bg addSubview:resBtn];
+
+        ctrl.panel = panel;
+        g_session_ctrl = ctrl;
+        [ctrl parseAndReload:payload];
         [panel makeKeyAndOrderFront:nil];
     }
 }

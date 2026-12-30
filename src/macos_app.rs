@@ -163,6 +163,11 @@ unsafe extern "C" {
         items_ptr: *const u8,
         items_len: usize,
     );
+    fn tm_show_session_manager_panel(
+        win_id: u32,
+        payload_ptr: *const u8,
+        payload_len: usize,
+    );
 }
 
 const TAB_BAR_H: f64 = 32.0;
@@ -331,7 +336,7 @@ struct SavedWindow {
     tabs: Vec<SavedTab>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedTab {
     custom_title: Option<String>,
     #[serde(default)]
@@ -339,7 +344,11 @@ struct SavedTab {
     root: SavedSplitNode,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 enum SavedSplitNode {
     Pane {
@@ -347,6 +356,9 @@ enum SavedSplitNode {
         custom_name: Option<String>,
         cwd: Option<String>,
         command: Option<String>,
+        #[serde(default = "default_true")]
+        auto_run: bool,
+        #[serde(default)]
         history: Vec<String>,
     },
     Split {
@@ -355,6 +367,250 @@ enum SavedSplitNode {
         first: Box<SavedSplitNode>,
         second: Box<SavedSplitNode>,
     },
+}
+
+impl SavedSplitNode {
+    fn pane_count(&self) -> usize {
+        match self {
+            SavedSplitNode::Pane { .. } => 1,
+            SavedSplitNode::Split { first, second, .. } => first.pane_count() + second.pane_count(),
+        }
+    }
+
+    fn collect_preview_tiles(
+        &self,
+        rx: f64,
+        ry: f64,
+        rw: f64,
+        rh: f64,
+        out: &mut Vec<(f64, f64, f64, f64, String, String, bool)>,
+    ) {
+        match self {
+            SavedSplitNode::Pane { cwd, command, auto_run, .. } => {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let folder = match cwd.as_deref() {
+                    None => "~".to_string(),
+                    Some(dir) if !std::path::Path::new(dir).is_dir() => format!("{dir} (missing)"),
+                    Some(dir) if !home.is_empty() && dir == home => "~".to_string(),
+                    Some(dir) if !home.is_empty() && dir.starts_with(&format!("{home}/")) => {
+                        format!("~{}", &dir[home.len()..])
+                    }
+                    Some(dir) => dir.to_string(),
+                };
+                let dir_exists = cwd.as_deref().is_some_and(|d| std::path::Path::new(d).is_dir());
+                let cmd_str = command.clone().unwrap_or_default();
+                out.push((rx, ry, rw, rh, folder, cmd_str, *auto_run && dir_exists));
+            }
+            SavedSplitNode::Split { horizontal, ratio, first, second } => {
+                let r = ratio.clamp(0.10, 0.90);
+                if *horizontal {
+                    first.collect_preview_tiles(rx, ry, rw * r, rh, out);
+                    second.collect_preview_tiles(rx + rw * r, ry, rw * (1.0 - r), rh, out);
+                } else {
+                    first.collect_preview_tiles(rx, ry, rw, rh * r, out);
+                    second.collect_preview_tiles(rx, ry + rh * r, rw, rh * (1.0 - r), out);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NamedSession {
+    name: String,
+    active_tab: usize,
+    tabs: Vec<SavedTab>,
+}
+
+impl NamedSession {
+    fn summary(&self) -> String {
+        let tc = self.tabs.len();
+        let pc: usize = self.tabs.iter().map(|t| t.root.pane_count()).sum();
+        format!(
+            "{tc} tab{}, {pc} panel{}",
+            if tc == 1 { "" } else { "s" },
+            if pc == 1 { "" } else { "s" }
+        )
+    }
+
+    fn is_trivial(&self) -> bool {
+        let home = std::env::var("HOME").ok();
+        match self.tabs.as_slice() {
+            [SavedTab {
+                custom_title: None,
+                root: SavedSplitNode::Pane { cwd, command: None, .. },
+                ..
+            }] => cwd.is_none() || *cwd == home,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct NamedSessionsFile {
+    #[serde(default)]
+    sessions: Vec<NamedSession>,
+}
+
+fn named_sessions_path() -> Option<std::path::PathBuf> {
+    ProjectDirs::from("io", "termilyon", "termilyon")
+        .map(|d| d.data_local_dir().join("sessions.toml"))
+}
+
+fn autosave_sessions_dir() -> Option<std::path::PathBuf> {
+    ProjectDirs::from("io", "termilyon", "termilyon")
+        .map(|d| d.data_local_dir().join("autosave"))
+}
+
+fn write_private_file(path: &std::path::Path, content: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+    {
+        if f.write_all(content.as_bytes()).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+fn load_named_sessions() -> Vec<NamedSession> {
+    let Some(path) = named_sessions_path() else { return Vec::new() };
+    let Ok(text) = fs::read_to_string(path) else { return Vec::new() };
+    toml::from_str::<NamedSessionsFile>(&text)
+        .map(|f| f.sessions)
+        .unwrap_or_default()
+}
+
+fn save_named_sessions(sessions: &[NamedSession]) {
+    let Some(path) = named_sessions_path() else { return };
+    if let Ok(text) = toml::to_string_pretty(&NamedSessionsFile { sessions: sessions.to_vec() }) {
+        write_private_file(&path, &text);
+    }
+}
+
+fn list_closed_autosaves() -> Vec<(std::path::PathBuf, NamedSession)> {
+    let Some(dir) = autosave_sessions_dir() else { return Vec::new() };
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let mut found: Vec<(std::time::SystemTime, std::path::PathBuf, NamedSession)> = Vec::new();
+    for e in entries.flatten() {
+        let path = e.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+            continue;
+        }
+        // Skip autosave owned by a still-running Termilyon process
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            if let Some((pid_s, start_s)) = stem.split_once('_') {
+                if let Ok(pid) = pid_s.parse::<u32>() {
+                    if crate::platform::process_is_running(pid)
+                        && crate::platform::process_start_time(pid).as_deref() == Some(start_s)
+                    {
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(sess) = toml::from_str::<NamedSession>(&text) {
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                found.push((mtime, path, sess));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().take(5).map(|(_, p, s)| (p, s)).collect()
+}
+
+fn write_closed_window_autosave(sess: &NamedSession) {
+    if sess.is_trivial() {
+        return;
+    }
+    let Some(dir) = autosave_sessions_dir() else { return };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("closed_{stamp}.toml"));
+    if let Ok(text) = toml::to_string_pretty(sess) {
+        write_private_file(&path, &text);
+    }
+    // Prune older closed autosaves beyond 5
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+            .flatten()
+            .map(|e| {
+                let m = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                (m, e.path())
+            })
+            .filter(|(_, p)| p.extension().and_then(|s| s.to_str()) == Some("toml"))
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old) in files.into_iter().skip(5) {
+            let _ = fs::remove_file(old);
+        }
+    }
+}
+
+fn encode_sessions_preview_payload() -> String {
+    let mut out = String::new();
+    let sanitize = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let mut emit_entry = |id: &str, name: &str, is_auto: bool, sess: &NamedSession| {
+        out.push_str(&format!(
+            "S\t{}\t{}\t{}\t{}\n",
+            sanitize(id),
+            sanitize(name),
+            sanitize(&sess.summary()),
+            if is_auto { "1" } else { "0" }
+        ));
+        for (ti, tab) in sess.tabs.iter().enumerate() {
+            let title = tab.custom_title.as_deref().unwrap_or("");
+            out.push_str(&format!(
+                "T\t{}\t{}\t{}\n",
+                ti,
+                if ti == sess.active_tab { "1" } else { "0" },
+                sanitize(title)
+            ));
+            let mut tiles = Vec::new();
+            tab.root.collect_preview_tiles(0.0, 0.0, 1.0, 1.0, &mut tiles);
+            for (rx, ry, rw, rh, folder, cmd, auto_run) in tiles {
+                out.push_str(&format!(
+                    "P\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\n",
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    sanitize(&folder),
+                    sanitize(&cmd),
+                    if auto_run { "1" } else { "0" }
+                ));
+            }
+        }
+    };
+
+    for sess in &load_named_sessions() {
+        emit_entry(&format!("named:{}", sess.name), &sess.name, false, sess);
+    }
+    for (idx, (path, sess)) in list_closed_autosaves().into_iter().enumerate() {
+        let label = format!("Last session #{}", idx + 1);
+        emit_entry(&format!("auto:{}", path.display()), &label, true, &sess);
+    }
+    out
+}
+
+fn open_session_manager(win_id: u32) {
+    let payload = encode_sessions_preview_payload();
+    unsafe { tm_show_session_manager_panel(win_id, payload.as_ptr(), payload.len()); }
 }
 
 fn session_file_path() -> Option<std::path::PathBuf> {
@@ -1299,8 +1555,8 @@ impl AppState {
         if !pending_cmds.is_empty() {
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(250));
-                for (fd, cmd) in pending_cmds {
-                    let line = format!("{cmd}\n");
+                for (fd, cmd, auto_run) in pending_cmds {
+                    let line = if auto_run { format!("{cmd}\n") } else { cmd };
                     let _ = unsafe { libc::write(fd, line.as_ptr() as *const libc::c_void, line.len()) };
                 }
             });
@@ -1684,28 +1940,120 @@ impl AppState {
         }
     }
 
+    fn snapshot_window_named(&self, win_id: u32, name: String) -> Option<NamedSession> {
+        let ws = self.windows.get(&win_id)?;
+        let mut tabs = Vec::new();
+        for tab in &ws.tabs {
+            tabs.push(SavedTab {
+                custom_title: tab.custom_title.clone(),
+                color_rgb: tab.color_rgb,
+                root: self.snapshot_split_node(&tab.root),
+            });
+        }
+        if tabs.is_empty() {
+            return None;
+        }
+        Some(NamedSession {
+            name,
+            active_tab: ws.active_tab.min(tabs.len().saturating_sub(1)),
+            tabs,
+        })
+    }
+
+    fn restore_named_session(&mut self, win_id: u32, sess: &NamedSession) {
+        if sess.tabs.is_empty() {
+            return;
+        }
+        let replace_blank = self
+            .snapshot_window_named(win_id, String::new())
+            .is_some_and(|cur| cur.is_trivial());
+
+        let mut pending_cmds: Vec<(libc::c_int, String, bool)> = Vec::new();
+        let mut new_tabs = Vec::new();
+        for st in &sess.tabs {
+            let (root, focus_pid) = self.restore_split_node(win_id, &st.root, &mut pending_cmds);
+            new_tabs.push(TabState {
+                custom_title: st.custom_title.clone(),
+                color_rgb: st.color_rgb,
+                root,
+                focused_pane: focus_pid,
+            });
+        }
+        let mut old_panes_to_drop = Vec::new();
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            let base_idx = if replace_blank {
+                for t in ws.tabs.drain(..) {
+                    t.root.collect_panes(&mut old_panes_to_drop);
+                }
+                0
+            } else {
+                ws.tabs.len()
+            };
+            ws.tabs.extend(new_tabs);
+            let target_tab = (base_idx + sess.active_tab).min(ws.tabs.len().saturating_sub(1));
+            ws.active_tab = target_tab;
+            ws.peek_tabbar();
+            ws.recompute_layout();
+        }
+        for pid in old_panes_to_drop {
+            self.panes.remove(&pid);
+            self.pane_custom_names.remove(&pid);
+        }
+        self.sync_pty_sizes(win_id);
+        self.update_anim_timer();
+        if !pending_cmds.is_empty() {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                for (fd, cmd, auto_run) in pending_cmds {
+                    let payload = if auto_run { format!("{cmd}\n") } else { cmd };
+                    let _ = unsafe {
+                        libc::write(fd, payload.as_ptr() as *const libc::c_void, payload.len())
+                    };
+                }
+            });
+        }
+        unsafe { tm_invalidate_window(win_id); }
+    }
+
     fn snapshot_split_node(&self, node: &SplitNode) -> SavedSplitNode {
         match node {
             SplitNode::Pane(pid) => {
-                let (cwd, command, history) = if let Some(p) = self.panes.get(pid) {
+                let (cwd, command, auto_run, history) = if let Some(p) = self.panes.get(pid) {
                     let cwd = p.cwd();
-                    let command = p.foreground_pid().and_then(|fg_pid| {
-                        let args = crate::platform::process_command(fg_pid)?;
-                        crate::platform::build_resume_command(fg_pid, &args, &self.cfg.session_autorun)
-                    });
+                    let (command, auto_run) = p
+                        .foreground_pid()
+                        .and_then(|fg_pid| {
+                            let args = crate::platform::process_command(fg_pid)?;
+                            let bin = crate::platform::normalize_ps_comm(args.first()?);
+                            if matches!(bin, "zsh" | "bash" | "sh" | "fish" | "login") {
+                                return None;
+                            }
+                            if let Some(auto_cmd) = crate::platform::build_resume_command(
+                                fg_pid,
+                                &args,
+                                &self.cfg.session_autorun,
+                            ) {
+                                Some((Some(auto_cmd), true))
+                            } else {
+                                // Non-autorun command: preserve it so restore pre-types it and waits for Enter!
+                                Some((Some(args.join(" ")), false))
+                            }
+                        })
+                        .unwrap_or((None, false));
                     let history = p
                         .grid
                         .lock()
                         .map(|g| g.recent_lines(120))
                         .unwrap_or_default();
-                    (cwd, command, history)
+                    (cwd, command, auto_run, history)
                 } else {
-                    (None, None, Vec::new())
+                    (None, None, false, Vec::new())
                 };
                 SavedSplitNode::Pane {
                     custom_name: self.pane_custom_names.get(pid).cloned(),
                     cwd,
                     command,
+                    auto_run,
                     history,
                 }
             }
@@ -1728,14 +2076,15 @@ impl AppState {
         &mut self,
         win_id: u32,
         saved: &SavedSplitNode,
-        pending_cmds: &mut Vec<(libc::c_int, String)>,
+        pending_cmds: &mut Vec<(libc::c_int, String, bool)>,
     ) -> (SplitNode, u32) {
         static NEXT_RESTORE_SPLIT_ID: std::sync::atomic::AtomicU32 =
             std::sync::atomic::AtomicU32::new(10_000);
         match saved {
-            SavedSplitNode::Pane { custom_name, cwd, command, history } => {
+            SavedSplitNode::Pane { custom_name, cwd, command, auto_run, history } => {
                 let fallback_home = std::env::var("HOME").ok();
-                let dir = cwd.as_deref().or(fallback_home.as_deref());
+                let dir_exists = cwd.as_deref().is_some_and(|d| std::path::Path::new(d).is_dir());
+                let dir = if dir_exists { cwd.as_deref() } else { fallback_home.as_deref() };
                 let pid = self.spawn_pane(win_id, dir, 80, 24);
                 if let Some(name) = custom_name {
                     if !name.is_empty() {
@@ -1749,7 +2098,8 @@ impl AppState {
                         }
                     }
                     if let Some(cmd) = command {
-                        pending_cmds.push((sess.master_fd, cmd.clone()));
+                        // Safety rule: if the saved folder no longer exists, pre-type without Enter!
+                        pending_cmds.push((sess.master_fd, cmd.clone(), *auto_run && dir_exists));
                     }
                 }
                 (SplitNode::Pane(pid), pid)
@@ -1794,7 +2144,7 @@ impl AppState {
         }
 
         let mut to_create = Vec::new();
-        let mut pending_cmds: Vec<(libc::c_int, String)> = Vec::new();
+        let mut pending_cmds: Vec<(libc::c_int, String, bool)> = Vec::new();
 
         for sw in &saved.windows {
             let wid = self.next_win_id;
@@ -1855,8 +2205,17 @@ impl AppState {
             to_create.push((wid, sw.width.max(400.0), sw.height.max(300.0), false));
         }
 
-        for (fd, cmd) in pending_cmds {
-            send_delayed_cmd(fd, cmd);
+        for (fd, cmd, auto_run) in pending_cmds {
+            if auto_run {
+                send_delayed_cmd(fd, cmd);
+            } else {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(450));
+                    let _ = unsafe {
+                        libc::write(fd, cmd.as_ptr() as *const libc::c_void, cmd.len())
+                    };
+                });
+            }
         }
         to_create
     }
@@ -3608,6 +3967,10 @@ pub extern "C" fn tm_on_key_down(
         // macOS Command shortcuts
         if cmd {
             match text.to_ascii_lowercase().as_str() {
+                "o" if shift => {
+                    deferred_manager = Some((win_id, 2));
+                    return;
+                }
                 "s" if shift => {
                     deferred_manager = Some((win_id, 0));
                     return;
@@ -3812,10 +4175,11 @@ pub extern "C" fn tm_on_key_down(
         unsafe { tm_close_window(cwid); }
     }
     if let Some((mwid, mode)) = deferred_manager {
-        if mode == 0 {
-            open_ssh_manager(mwid);
-        } else {
-            open_password_manager(mwid);
+        match mode {
+            0 => open_ssh_manager(mwid),
+            1 => open_password_manager(mwid),
+            2 => open_session_manager(mwid),
+            _ => {}
         }
     }
 }
@@ -3907,6 +4271,49 @@ pub extern "C" fn tm_on_manager_action(
         13 => {
             unsafe { tm_keychain_delete(a.as_ptr(), a.len()); }
             open_password_manager(win_id);
+        }
+        // Session Manager: Save Current Window
+        21 => {
+            let name = a.trim().to_string();
+            if !name.is_empty() {
+                let snap = with_app(|app| app.snapshot_window_named(win_id, name.clone())).flatten();
+                if let Some(sess) = snap {
+                    let mut all = load_named_sessions();
+                    if let Some(existing) = all.iter_mut().find(|s| s.name == name) {
+                        *existing = sess;
+                    } else {
+                        all.push(sess);
+                    }
+                    save_named_sessions(&all);
+                }
+            }
+            open_session_manager(win_id);
+        }
+        // Session Manager: Restore Selected Session (named or closed autosave)
+        22 => {
+            let target: Option<NamedSession> = if let Some(nm) = a.strip_prefix("named:") {
+                load_named_sessions().into_iter().find(|s| s.name == nm)
+            } else if let Some(path_str) = a.strip_prefix("auto:") {
+                fs::read_to_string(path_str)
+                    .ok()
+                    .and_then(|t| toml::from_str::<NamedSession>(&t).ok())
+            } else {
+                None
+            };
+            if let Some(sess) = target {
+                with_app(|app| app.restore_named_session(win_id, &sess));
+            }
+        }
+        // Session Manager: Delete Selected Session
+        23 => {
+            if let Some(nm) = a.strip_prefix("named:") {
+                let mut all = load_named_sessions();
+                all.retain(|s| s.name != nm);
+                save_named_sessions(&all);
+            } else if let Some(path_str) = a.strip_prefix("auto:") {
+                let _ = fs::remove_file(path_str);
+            }
+            open_session_manager(win_id);
         }
         _ => {}
     }
@@ -4115,6 +4522,19 @@ pub extern "C" fn tm_on_menu_action(win_id: u32, pane_id: u32, action_id: i32) {
         return;
     }
 
+    if action_id == 16 {
+        open_session_manager(win_id);
+        return;
+    }
+    if action_id == 17 {
+        open_ssh_manager(win_id);
+        return;
+    }
+    if action_id == 18 {
+        open_password_manager(win_id);
+        return;
+    }
+
     let mut deferred_close: Option<u32> = None;
     with_app(|app| match action_id {
         1 => {
@@ -4190,8 +4610,11 @@ pub extern "C" fn tm_on_app_terminate() {
 #[unsafe(no_mangle)]
 pub extern "C" fn tm_on_window_close(win_id: u32) {
     with_app(|app| {
-        // Save full session BEFORE dropping the last window so restart restores all tabs/splits/history!
+        // Save full session + Last-5-Closed autosave BEFORE dropping the window!
         app.save_session();
+        if let Some(snap) = app.snapshot_window_named(win_id, String::new()) {
+            write_closed_window_autosave(&snap);
+        }
         if let Some(ws) = app.windows.remove(&win_id) {
             let mut pids = Vec::new();
             for tab in ws.tabs {

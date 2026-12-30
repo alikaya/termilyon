@@ -936,6 +936,49 @@ fn build_cached_context_menu(root_overlay: &gtk::Overlay) -> CachedContextMenu {
     make_cached_sep(&card);
 
     let t = Rc::clone(&target);
+    make_cached_item(&card, "view-grid-symbolic", "Sessions…", false, move || {
+        if let Some((ov, _)) = t.borrow().as_ref() {
+            if let (Some(win), Some(nb)) = (
+                find_root_window(ov.upcast_ref()),
+                find_parent_notebook(ov.upcast_ref()),
+            ) {
+                if let Ok(app_win) = win.downcast::<gtk::ApplicationWindow>() {
+                    with_app_context(|cfg, counter| {
+                        crate::session::show_session_manager_dialog(&app_win, &nb, cfg, counter);
+                    });
+                }
+            }
+        }
+    });
+
+    let t = Rc::clone(&target);
+    make_cached_item(&card, "network-server-symbolic", "SSH Servers…", false, move || {
+        if let Some((ov, term)) = t.borrow().as_ref() {
+            if let Some(win) = find_root_window(ov.upcast_ref()) {
+                if let Ok(app_win) = win.downcast::<gtk::ApplicationWindow>() {
+                    crate::show_ssh_manager_dialog(&app_win, Some(term.clone()));
+                }
+            }
+        }
+    });
+
+    let t = Rc::clone(&target);
+    make_cached_item(&card, "dialog-password-symbolic", "Passwords…", false, move || {
+        if let Some((ov, term)) = t.borrow().as_ref() {
+            if let Some(win) = find_root_window(ov.upcast_ref()) {
+                if let Ok(app_win) = win.downcast::<gtk::ApplicationWindow>() {
+                    with_app_context(|cfg, _| {
+                        let secret = cfg.borrow().secret.clone();
+                        crate::show_password_manager_dialog(&app_win, secret, Some(term.clone()));
+                    });
+                }
+            }
+        }
+    });
+
+    make_cached_sep(&card);
+
+    let t = Rc::clone(&target);
     make_cached_item(&card, "list-add-symbolic", "New Tab", false, move || {
         if let Some((ov, _)) = t.borrow().as_ref() {
             if let Some(nb) = find_parent_notebook(ov.upcast_ref()) {

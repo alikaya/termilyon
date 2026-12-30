@@ -2199,7 +2199,7 @@ fn show_add_password_dialog(
     dialog.present();
 }
 
-fn show_password_manager_dialog(window: &gtk::ApplicationWindow, secret: String, active_term: Option<Terminal>) {
+pub(crate) fn show_password_manager_dialog(window: &gtk::ApplicationWindow, secret: String, active_term: Option<Terminal>) {
     if secret.is_empty() {
         let dialog = gtk::Dialog::new();
         dialog.set_title(Some("Password Manager"));
@@ -2640,7 +2640,7 @@ fn show_add_server_dialog(
     dialog.present();
 }
 
-fn show_ssh_manager_dialog(window: &gtk::ApplicationWindow, active_term: Option<Terminal>) {
+pub(crate) fn show_ssh_manager_dialog(window: &gtk::ApplicationWindow, active_term: Option<Terminal>) {
     let active_terminal = Rc::new(RefCell::new(active_term));
     let servers = Rc::new(RefCell::new(load_ssh_servers()));
 

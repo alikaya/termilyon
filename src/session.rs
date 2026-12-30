@@ -181,7 +181,11 @@ fn restore_input(args: &[String], autorun: &[String], shell: &str) -> String {
         _ => true,
     };
     let line = args.iter().map(|arg| shell_quote(arg)).collect::<Vec<_>>().join(" ");
-    if safe && quoting_is_known(shell) && autorun.iter().any(|allowed| allowed == name) {
+    let is_ai_cli = crate::platform::detect_ai_cli_name(&args).is_some();
+    if safe
+        && quoting_is_known(shell)
+        && (is_ai_cli || autorun.iter().any(|allowed| allowed == name))
+    {
         format!("{line}\n")
     } else {
         line

@@ -8,9 +8,9 @@ Termilyon is a fast, ultra-low-RAM terminal emulator for **Linux** (GTK4 + VTE4)
 
 ![Splitting panels, resizing dividers, dragging tiles and revealing the autohide tab bar](docs/panels.gif)
 
-**Workspaces, tab swipes, and undo** — switch tabs with 120Hz horizontal swipe animations, middle-click to shut down tabs or individual group sub-panes, and restore closed tabs from memory with `Ctrl+Shift+Z`.
+**Sessions & Workspaces** — save a multi-tab split workspace (`Cmd+Shift+O` / `Ctrl+Shift+O`), inspect its live to-scale visual preview (folders, commands, and `auto` / `waits for Enter` badges), and restore it cleanly.
 
-![Switching tabs smoothly, middle-click closing and restoring with Ctrl+Shift+Z](docs/sessions.gif)
+![Saving a workspace, previewing its tabs and splits to scale, and restoring it](docs/sessions.gif)
 
 **SSH and password managers** — connect to a saved SSH server (`Cmd+Shift+S` / `Ctrl+Shift+S`) with live titlebar task icons, and inject a stored passphrase straight from Apple Keychain (`Cmd+Shift+A`) or the encrypted store (`Ctrl+Shift+A`) without touching the clipboard.
 
@@ -172,6 +172,7 @@ cargo run -- --theme-file /path/to/theme.toml
 - `Cmd+T`: new tab (auto-shows tab bar)
 - `Cmd+W`: close focused pane / tab
 - `Cmd+D` / `Cmd+Shift+D`: split horizontal / vertical
+- `Cmd+Shift+O`: Session / Workspace manager (save / to-scale visual preview / restore / delete + last 5 closed autosaves)
 - `Cmd+Shift+S`: SSH server manager (add / connect / delete)
 - `Cmd+Shift+A`: Password manager backed by Apple Keychain (save / send to terminal / delete, `0 KB` idle RAM)
 - `Cmd+1..9`, `Cmd+Shift+[/]`, `Ctrl+Tab`, `Ctrl+Shift+Tab`: switch tabs with horizontal swipe + tab bar peek
