@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
+#import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
@@ -80,10 +81,35 @@ typedef struct {
 static id<MTLDevice> g_mtl_device = nil;
 static id<MTLCommandQueue> g_mtl_queue = nil;
 static id<MTLRenderPipelineState> g_mtl_pipe = nil;
+static id<MTLRenderPipelineState> g_mtl_img_pipe = nil;
 static id<MTLSamplerState> g_mtl_sampler = nil;
 static id<MTLTexture> g_atlas_tex = nil;
 static id<MTLBuffer> g_quad_buf = nil;
 static size_t g_quad_buf_cap = 0;
+
+// Hard-capped LRU Metal texture cache for Kitty Graphics Protocol (max 16 MiB)
+#define IMG_CACHE_CAP 48
+#define IMG_CACHE_MAX_BYTES (16 * 1024 * 1024)
+#define MAX_FRAME_IMGS 64
+
+typedef struct {
+    uint64_t id;
+    uint64_t last_used;
+    size_t bytes;
+    __strong id<MTLTexture> tex;
+} ImgCacheEntry;
+
+typedef struct {
+    float x, y, w, h;
+    float clip_x, clip_y, clip_w, clip_h;
+    __unsafe_unretained id<MTLTexture> tex;
+} FrameImgDraw;
+
+static ImgCacheEntry g_img_cache[IMG_CACHE_CAP];
+static size_t g_img_cache_bytes = 0;
+static uint64_t g_img_lru_tick = 1;
+static FrameImgDraw g_frame_imgs[MAX_FRAME_IMGS];
+static size_t g_frame_img_count = 0;
 
 static AtlasEntry g_atlas_map[ATLAS_HASH_CAP];
 static int g_atlas_x = 1;
@@ -195,6 +221,29 @@ static NSString *const kMetalShaderSource = @"\n"
 "        return float4(in.color.rgb, in.color.a * min(f0, f1));\n"
 "    }\n"
 "    return in.color;\n"
+"}\n"
+"\n"
+"struct ImgUniforms {\n"
+"    float4 viewport;\n"
+"    float4 rect;\n"
+"};\n"
+"struct ImgVSOut {\n"
+"    float4 pos [[position]];\n"
+"    float2 uv;\n"
+"};\n"
+"vertex ImgVSOut tm_img_vert(uint vid [[vertex_id]], constant ImgUniforms &u [[buffer(0)]]) {\n"
+"    float2 corner = float2(vid & 1, (vid >> 1) & 1);\n"
+"    float2 px = u.rect.xy + corner * u.rect.zw;\n"
+"    float2 ndc = float2((px.x / u.viewport.x) * 2.0 - 1.0, 1.0 - (px.y / u.viewport.y) * 2.0);\n"
+"    ImgVSOut o;\n"
+"    o.pos = float4(ndc, 0.0, 1.0);\n"
+"    o.uv = corner;\n"
+"    return o;\n"
+"}\n"
+"fragment float4 tm_img_frag(ImgVSOut in [[stage_in]],\n"
+"                            texture2d<float> img [[texture(0)]],\n"
+"                            sampler samp [[sampler(0)]]) {\n"
+"    return img.sample(samp, in.uv);\n"
 "}\n";
 
 static inline TmQuad *frame_push(TmFrame *f) {
@@ -261,6 +310,19 @@ static bool init_metal_once(void) {
         NSLog(@"Termilyon Metal pipeline error: %@", err);
         return false;
     }
+
+    MTLRenderPipelineDescriptor *ipd = [[MTLRenderPipelineDescriptor alloc] init];
+    ipd.vertexFunction = [lib newFunctionWithName:@"tm_img_vert"];
+    ipd.fragmentFunction = [lib newFunctionWithName:@"tm_img_frag"];
+    ipd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    ipd.colorAttachments[0].blendingEnabled = YES;
+    ipd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    ipd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+    ipd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    ipd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    ipd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    ipd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    g_mtl_img_pipe = [g_mtl_device newRenderPipelineStateWithDescriptor:ipd error:&err];
 
     MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
     sd.minFilter = MTLSamplerMinMagFilterLinear;
@@ -549,6 +611,7 @@ static TmMenuActionTarget *g_menu_target = nil;
     }
 
     g_frame.count = 0;
+    g_frame_img_count = 0;
     g_frame.view_w = (float)w;
     g_frame.view_h = (float)h;
     tm_on_draw(self.winId, &g_frame, w, h);
@@ -586,6 +649,33 @@ static TmMenuActionTarget *g_menu_target = nil;
                     vertexStart:0
                     vertexCount:4
                   instanceCount:g_frame.count];
+        }
+        if (g_frame_img_count > 0 && g_mtl_img_pipe) {
+            [enc setRenderPipelineState:g_mtl_img_pipe];
+            [enc setFragmentSamplerState:g_mtl_sampler atIndex:0];
+            NSUInteger dw = drawable.texture.width;
+            NSUInteger dh = drawable.texture.height;
+            for (size_t i = 0; i < g_frame_img_count; i++) {
+                FrameImgDraw *d = &g_frame_imgs[i];
+                if (!d->tex) continue;
+                int sx = (int)floor(d->clip_x * scale);
+                int sy = (int)floor(d->clip_y * scale);
+                int sw = (int)ceil(d->clip_w * scale);
+                int sh = (int)ceil(d->clip_h * scale);
+                if (sx < 0) { sw += sx; sx = 0; }
+                if (sy < 0) { sh += sy; sy = 0; }
+                if (sx >= (int)dw || sy >= (int)dh || sw <= 0 || sh <= 0) continue;
+                if (sx + sw > (int)dw) sw = (int)dw - sx;
+                if (sy + sh > (int)dh) sh = (int)dh - sy;
+                MTLScissorRect sc = { (NSUInteger)sx, (NSUInteger)sy, (NSUInteger)sw, (NSUInteger)sh };
+                [enc setScissorRect:sc];
+                struct { float vx, vy, p0, p1, rx, ry, rw, rh; } iu = {
+                    (float)w, (float)h, 0.0f, 0.0f, d->x, d->y, d->w, d->h
+                };
+                [enc setVertexBytes:&iu length:sizeof(iu) atIndex:0];
+                [enc setFragmentTexture:d->tex atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            }
         }
         [enc endEncoding];
         [cb presentDrawable:drawable];
@@ -1288,6 +1378,156 @@ static bool emit_geometric_glyph(TmFrame *f, uint32_t cp, double x, double y, do
 
     #undef EMIT_BOX
     return false;
+}
+
+static id<MTLTexture> img_cache_get_or_load(
+    uint64_t img_id,
+    const uint8_t *path_ptr, size_t path_len,
+    const uint8_t *data_ptr, size_t data_len,
+    int max_px
+) {
+    if (!g_mtl_device || img_id == 0) return nil;
+    g_img_lru_tick++;
+
+    int empty_slot = -1;
+    int lru_slot = 0;
+    uint64_t lru_tick = UINT64_MAX;
+
+    for (int i = 0; i < IMG_CACHE_CAP; i++) {
+        if (g_img_cache[i].id == img_id && g_img_cache[i].tex != nil) {
+            g_img_cache[i].last_used = g_img_lru_tick;
+            return g_img_cache[i].tex;
+        }
+        if (g_img_cache[i].id == 0 && empty_slot < 0) {
+            empty_slot = i;
+        } else if (g_img_cache[i].id != 0 && g_img_cache[i].last_used < lru_tick) {
+            lru_tick = g_img_cache[i].last_used;
+            lru_slot = i;
+        }
+    }
+
+    // Decode & downsample directly to display pixel size via ImageIO
+    CGImageSourceRef src = NULL;
+    if (path_ptr && path_len > 0) {
+        NSString *p = [[NSString alloc] initWithBytes:path_ptr length:path_len encoding:NSUTF8StringEncoding];
+        if (p) {
+            NSURL *url = [NSURL fileURLWithPath:p];
+            src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+        }
+    } else if (data_ptr && data_len > 0) {
+        NSData *d = [NSData dataWithBytesNoCopy:(void *)data_ptr length:data_len freeWhenDone:NO];
+        src = CGImageSourceCreateWithData((__bridge CFDataRef)d, NULL);
+    }
+    if (!src) return nil;
+
+    if (max_px < 32) max_px = 32;
+    if (max_px > 1024) max_px = 1024;
+    NSDictionary *opts = @{
+        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(max_px),
+        (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @NO,
+    };
+    CGImageRef cgimg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+    CFRelease(src);
+    if (!cgimg) return nil;
+
+    size_t iw = CGImageGetWidth(cgimg);
+    size_t ih = CGImageGetHeight(cgimg);
+    if (iw == 0 || ih == 0) {
+        CGImageRelease(cgimg);
+        return nil;
+    }
+
+    size_t bpr = iw * 4;
+    size_t total = bpr * ih;
+    uint8_t *rgba = (uint8_t *)calloc(1, total);
+    if (!rgba) {
+        CGImageRelease(cgimg);
+        return nil;
+    }
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        rgba, iw, ih, 8, bpr, cs,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+    );
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(rgba);
+        CGImageRelease(cgimg);
+        return nil;
+    }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)iw, (CGFloat)ih), cgimg);
+    CGContextRelease(ctx);
+    CGImageRelease(cgimg);
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:iw
+                                                                                 height:ih
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeManaged;
+    id<MTLTexture> tex = [g_mtl_device newTextureWithDescriptor:td];
+    if (tex) {
+        [tex replaceRegion:MTLRegionMake2D(0, 0, iw, ih) mipmapLevel:0 withBytes:rgba bytesPerRow:bpr];
+    }
+    free(rgba);
+    if (!tex) return nil;
+
+    // Evict LRU entries until within hard 16 MiB cap
+    while (g_img_cache_bytes + total > IMG_CACHE_MAX_BYTES) {
+        int victim = -1;
+        uint64_t vt = UINT64_MAX;
+        for (int i = 0; i < IMG_CACHE_CAP; i++) {
+            if (g_img_cache[i].id != 0 && g_img_cache[i].last_used < vt) {
+                vt = g_img_cache[i].last_used;
+                victim = i;
+            }
+        }
+        if (victim < 0) break;
+        g_img_cache_bytes -= g_img_cache[victim].bytes;
+        g_img_cache[victim].id = 0;
+        g_img_cache[victim].bytes = 0;
+        g_img_cache[victim].tex = nil;
+        if (empty_slot < 0) empty_slot = victim;
+    }
+
+    int slot = (empty_slot >= 0) ? empty_slot : lru_slot;
+    if (g_img_cache[slot].id != 0) {
+        g_img_cache_bytes -= g_img_cache[slot].bytes;
+    }
+    g_img_cache[slot].id = img_id;
+    g_img_cache[slot].last_used = g_img_lru_tick;
+    g_img_cache[slot].bytes = total;
+    g_img_cache[slot].tex = tex;
+    g_img_cache_bytes += total;
+    return tex;
+}
+
+void tm_draw_image(
+    void *frame_ctx,
+    uint64_t img_id,
+    double x, double y, double w, double h,
+    double clip_x, double clip_y, double clip_w, double clip_h,
+    const uint8_t *path_ptr, size_t path_len,
+    const uint8_t *data_ptr, size_t data_len
+) {
+    (void)frame_ctx;
+    if (g_frame_img_count >= MAX_FRAME_IMGS || w <= 1.0 || h <= 1.0) return;
+    int max_px = (int)ceil(fmax(w, h) * g_atlas_scale);
+    id<MTLTexture> tex = img_cache_get_or_load(img_id, path_ptr, path_len, data_ptr, data_len, max_px);
+    if (!tex) return;
+    FrameImgDraw *d = &g_frame_imgs[g_frame_img_count++];
+    d->x = (float)x;
+    d->y = (float)y;
+    d->w = (float)w;
+    d->h = (float)h;
+    d->clip_x = (float)clip_x;
+    d->clip_y = (float)clip_y;
+    d->clip_w = (float)clip_w;
+    d->clip_h = (float)clip_h;
+    d->tex = tex;
 }
 
 void tm_draw_cells(void *frame_ctx, const TmCell *cells, size_t cols, size_t rows,

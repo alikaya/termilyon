@@ -4,7 +4,9 @@ use std::rc::Rc;
 
 use gtk4 as gtk;
 use gtk::gdk;
+use gtk::glib;
 use gtk::graphene;
+use gtk::prelude::*;
 use vte4::prelude::*;
 use vte4::{Format, Terminal};
 
@@ -106,7 +108,6 @@ thread_local! {
 
 /// Records a closed tab's `(cwd, resume_cmd, custom_title)` in memory until window restart.
 pub fn record_closed_tab(page: &gtk::Widget, custom_title: Option<String>) {
-    use std::os::fd::AsRawFd;
     let (cwd, cmd) = if let Some(term) = find_terminal_in_widget(page) {
         if let Some(pty) = term.pty() {
             let fd = pty.fd().as_raw_fd();

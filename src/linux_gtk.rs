@@ -13,6 +13,7 @@ use clap::Parser;
 use directories::ProjectDirs;
 use gtk4 as gtk;
 use gtk::gdk;
+use gtk::glib;
 use gtk::prelude::*;
 use serde::{Deserialize, Serialize};
 use vte4::prelude::*;
@@ -74,23 +75,23 @@ struct RunningProcess {
 type RunningProcesses = Rc<RefCell<HashMap<String, RunningProcess>>>;
 
 #[derive(Debug, Clone)]
-struct Config {
-    scrollback_lines: i32,
-    font: String,
-    font_size: i32,
-    shell: String,
-    tab_title: String,
-    tab_bar_position: gtk::PositionType,
-    theme_file: Option<PathBuf>,
-    ssh_tab_bg: Option<String>,
-    split_resizer_hover_bg: Option<String>,
-    split_resizer_size: i32,
-    keybindings: KeyBindings,
-    secret: String,
+pub(crate) struct Config {
+    pub(crate) scrollback_lines: i32,
+    pub(crate) font: String,
+    pub(crate) font_size: i32,
+    pub(crate) shell: String,
+    pub(crate) tab_title: String,
+    pub(crate) tab_bar_position: gtk::PositionType,
+    pub(crate) theme_file: Option<PathBuf>,
+    pub(crate) ssh_tab_bg: Option<String>,
+    pub(crate) split_resizer_hover_bg: Option<String>,
+    pub(crate) split_resizer_size: i32,
+    pub(crate) keybindings: KeyBindings,
+    pub(crate) secret: String,
     // Oturum geri yüklenirken kendiliğinden başlatılacak programlar
-    session_autorun: Vec<String>,
-    session_autosave: bool,
-    show_window_controls: bool,
+    pub(crate) session_autorun: Vec<String>,
+    pub(crate) session_autosave: bool,
+    pub(crate) show_window_controls: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,33 +121,33 @@ struct CliArgs {
 }
 
 #[derive(Debug, Clone)]
-struct KeyBindings {
-    new_tab: KeyBinding,
-    close_tab: KeyBinding,
-    rename_tab: KeyBinding,
-    close_panel: KeyBinding,
-    split_vertical: KeyBinding,
-    split_horizontal: KeyBinding,
-    copy: KeyBinding,
-    paste: KeyBinding,
-    reload_config: KeyBinding,
-    show_keybindings: KeyBinding,
-    focus_left: KeyBinding,
-    focus_right: KeyBinding,
-    focus_up: KeyBinding,
-    focus_down: KeyBinding,
-    ssh_manager: KeyBinding,
-    password_manager: KeyBinding,
-    dev_manager: KeyBinding,
-    session_manager: KeyBinding,
-    tab_switch: Vec<KeyBinding>,
-    move_panel_to_tab: Vec<KeyBinding>,
+pub(crate) struct KeyBindings {
+    pub(crate) new_tab: KeyBinding,
+    pub(crate) close_tab: KeyBinding,
+    pub(crate) rename_tab: KeyBinding,
+    pub(crate) close_panel: KeyBinding,
+    pub(crate) split_vertical: KeyBinding,
+    pub(crate) split_horizontal: KeyBinding,
+    pub(crate) copy: KeyBinding,
+    pub(crate) paste: KeyBinding,
+    pub(crate) reload_config: KeyBinding,
+    pub(crate) show_keybindings: KeyBinding,
+    pub(crate) focus_left: KeyBinding,
+    pub(crate) focus_right: KeyBinding,
+    pub(crate) focus_up: KeyBinding,
+    pub(crate) focus_down: KeyBinding,
+    pub(crate) ssh_manager: KeyBinding,
+    pub(crate) password_manager: KeyBinding,
+    pub(crate) dev_manager: KeyBinding,
+    pub(crate) session_manager: KeyBinding,
+    pub(crate) tab_switch: Vec<KeyBinding>,
+    pub(crate) move_panel_to_tab: Vec<KeyBinding>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct KeyBinding {
-    key: gdk::Key,
-    modifiers: gdk::ModifierType,
+pub(crate) struct KeyBinding {
+    pub(crate) key: gdk::Key,
+    pub(crate) modifiers: gdk::ModifierType,
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,7 +182,7 @@ struct RawKeyBindings {
 }
 
 impl Config {
-    fn load() -> Self {
+    pub(crate) fn load() -> Self {
         #[cfg(target_os = "macos")]
         let default_shell = env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
         #[cfg(not(target_os = "macos"))]
@@ -800,7 +801,7 @@ fn build_ui_with_pane(
     window.present();
 }
 
-fn create_tab(
+pub(crate) fn create_tab(
     notebook: &gtk::Notebook,
     config: &Rc<RefCell<Config>>,
     counter: &Rc<Cell<u32>>,
@@ -814,7 +815,7 @@ fn create_tab(
 }
 
 // Verilen paneli içeren yeni bir sekme ekler, onu seçer ve sekmenin kök kutusunu döndürür.
-fn append_tab(
+pub(crate) fn append_tab(
     notebook: &gtk::Notebook,
     config: &Rc<RefCell<Config>>,
     counter: &Rc<Cell<u32>>,
@@ -864,7 +865,7 @@ fn append_tab(
     content
 }
 
-fn close_current_tab(
+pub(crate) fn close_current_tab(
     notebook: &gtk::Notebook,
     config: &Rc<RefCell<Config>>,
     counter: &Rc<Cell<u32>>,
@@ -879,7 +880,7 @@ fn close_current_tab(
     }
 }
 
-fn rename_current_tab(_window: &gtk::ApplicationWindow, notebook: &gtk::Notebook) {
+pub(crate) fn rename_current_tab(_window: &gtk::ApplicationWindow, notebook: &gtk::Notebook) {
     let Some(page) = notebook.current_page() else { return };
     let Some(child) = notebook.nth_page(Some(page)) else { return };
     let Some(tab_widget) = notebook.tab_label(&child) else { return };
@@ -887,7 +888,7 @@ fn rename_current_tab(_window: &gtk::ApplicationWindow, notebook: &gtk::Notebook
     ui_redesign::show_inline_rename_overlay(notebook, &label);
 }
 
-fn find_tab_label(tab_widget: &gtk::Widget) -> Option<gtk::Label> {
+pub(crate) fn find_tab_label(tab_widget: &gtk::Widget) -> Option<gtk::Label> {
     let mut child = tab_widget.first_child();
     while let Some(widget) = child {
         if let Ok(label) = widget.clone().downcast::<gtk::Label>() {
@@ -925,7 +926,7 @@ fn split_current_tab(
     ui_redesign::refresh_split_tab_indicators(notebook);
 }
 
-fn new_split(orientation: gtk::Orientation) -> gtk::Paned {
+pub(crate) fn new_split(orientation: gtk::Orientation) -> gtk::Paned {
     let paned = gtk::Paned::new(orientation);
     paned.set_wide_handle(true);
     paned.set_hexpand(true);
@@ -945,7 +946,7 @@ fn split_with(existing: &gtk::Widget, new_child: &gtk::Widget, orientation: gtk:
 
 // Odaktaki paneli `target` sıralı sekmeye taşır (son aktif panelinin altına).
 // Hedef sekme yoksa yeni sekme açılır; kaynak sekmede panel kalmazsa sekme kapanır.
-fn move_focused_panel_to_tab(
+pub(crate) fn move_focused_panel_to_tab(
     window: &gtk::Window,
     notebook: &gtk::Notebook,
     config: &Rc<RefCell<Config>>,
@@ -1072,7 +1073,7 @@ fn find_adjacent_terminal(
     }
 }
 
-fn find_terminal_in_widget(widget: &gtk::Widget) -> Option<Terminal> {
+pub(crate) fn find_terminal_in_widget(widget: &gtk::Widget) -> Option<Terminal> {
     if let Ok(terminal) = widget.clone().downcast::<Terminal>() {
         return Some(terminal);
     }
@@ -1107,7 +1108,7 @@ fn find_terminal_in_widget(widget: &gtk::Widget) -> Option<Terminal> {
     None
 }
 
-fn close_scrolled_widget(
+pub(crate) fn close_scrolled_widget(
     window: &gtk::Window,
     notebook: &gtk::Notebook,
     scrolled: &gtk::Overlay,
@@ -1123,7 +1124,7 @@ fn close_scrolled_widget(
     ui_redesign::refresh_split_tab_indicators(notebook);
 }
 
-fn collapse_paned(paned: gtk::Paned, removed: &gtk::Overlay) {
+pub(crate) fn collapse_paned(paned: gtk::Paned, removed: &gtk::Overlay) {
     let removed_widget = removed.clone().upcast::<gtk::Widget>();
     let start = paned.start_child();
     let end = paned.end_child();
@@ -1158,7 +1159,7 @@ fn collapse_paned(paned: gtk::Paned, removed: &gtk::Overlay) {
     }
 }
 
-fn replace_widget_in_parent(old: &gtk::Widget, replacement: &gtk::Widget) {
+pub(crate) fn replace_widget_in_parent(old: &gtk::Widget, replacement: &gtk::Widget) {
     let Some(parent) = old.parent() else { return };
     if let Ok(container) = parent.clone().downcast::<gtk::Box>() {
         container.remove(old);
@@ -1175,7 +1176,7 @@ fn replace_widget_in_parent(old: &gtk::Widget, replacement: &gtk::Widget) {
     }
 }
 
-fn find_scrolled_ancestor(widget: &gtk::Widget) -> Option<gtk::Overlay> {
+pub(crate) fn find_scrolled_ancestor(widget: &gtk::Widget) -> Option<gtk::Overlay> {
     let mut current = Some(widget.clone());
     while let Some(node) = current {
         if node.has_css_class("terminal-pane") {
@@ -1296,7 +1297,7 @@ fn spawn_shell(terminal: &Terminal, config: &Config, cwd: Option<String>) {
 }
 
 // Aktif panelin (terminalin foreground process group'unun) çalışma dizinini döndürür.
-fn terminal_cwd(terminal: &Terminal) -> Option<String> {
+pub(crate) fn terminal_cwd(terminal: &Terminal) -> Option<String> {
     let pty = terminal.pty()?;
     let fd = pty.fd().as_raw_fd();
     let pgrp = unsafe { libc::tcgetpgrp(fd) };
@@ -1339,12 +1340,12 @@ fn attach_attention_notifications(terminal: &Terminal) {
     });
 }
 
-struct TerminalWidget {
-    scrolled: gtk::Overlay,
-    terminal: Terminal,
+pub(crate) struct TerminalWidget {
+    pub(crate) scrolled: gtk::Overlay,
+    pub(crate) terminal: Terminal,
 }
 
-fn attach_font_scroll_handler(terminal: &Terminal, config: &Rc<RefCell<Config>>) {
+pub(crate) fn attach_font_scroll_handler(terminal: &Terminal, config: &Rc<RefCell<Config>>) {
     let ctrl = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
     let terminal = terminal.clone();
@@ -1378,7 +1379,7 @@ fn attach_font_scroll_handler(terminal: &Terminal, config: &Rc<RefCell<Config>>)
     terminal_ac.add_controller(ctrl);
 }
 
-fn create_terminal_widget(config: &Config, cwd: Option<String>) -> TerminalWidget {
+pub(crate) fn create_terminal_widget(config: &Config, cwd: Option<String>) -> TerminalWidget {
     let terminal = Terminal::new();
     terminal.set_scrollback_lines(config.scrollback_lines.into());
 
@@ -1420,7 +1421,7 @@ fn close_scrolled_widget_auto(scrolled: &gtk::Overlay) {
     close_scrolled_widget(&window, &notebook, scrolled);
 }
 
-fn find_parent_notebook(widget: &gtk::Widget) -> Option<gtk::Notebook> {
+pub(crate) fn find_parent_notebook(widget: &gtk::Widget) -> Option<gtk::Notebook> {
     let mut current = widget.parent();
     while let Some(node) = current {
         if let Ok(notebook) = node.clone().downcast::<gtk::Notebook>() {
@@ -1431,24 +1432,24 @@ fn find_parent_notebook(widget: &gtk::Widget) -> Option<gtk::Notebook> {
     None
 }
 
-fn find_root_window(widget: &gtk::Widget) -> Option<gtk::Window> {
+pub(crate) fn find_root_window(widget: &gtk::Widget) -> Option<gtk::Window> {
     widget
         .root()
         .and_then(|root| root.downcast::<gtk::Window>().ok())
 }
 
 #[derive(Debug, Clone)]
-struct Theme {
-    background: gdk::RGBA,
-    foreground: gdk::RGBA,
-    cursor: gdk::RGBA,
-    palette: [gdk::RGBA; 16],
-    ssh_tab_bg: Option<gdk::RGBA>,
-    split_resizer_hover_bg: Option<gdk::RGBA>,
-    tab_active_bg: Option<gdk::RGBA>,
-    tab_active_fg: Option<gdk::RGBA>,
-    tab_inactive_bg: Option<gdk::RGBA>,
-    tab_inactive_fg: Option<gdk::RGBA>,
+pub(crate) struct Theme {
+    pub(crate) background: gdk::RGBA,
+    pub(crate) foreground: gdk::RGBA,
+    pub(crate) cursor: gdk::RGBA,
+    pub(crate) palette: [gdk::RGBA; 16],
+    pub(crate) ssh_tab_bg: Option<gdk::RGBA>,
+    pub(crate) split_resizer_hover_bg: Option<gdk::RGBA>,
+    pub(crate) tab_active_bg: Option<gdk::RGBA>,
+    pub(crate) tab_active_fg: Option<gdk::RGBA>,
+    pub(crate) tab_inactive_bg: Option<gdk::RGBA>,
+    pub(crate) tab_inactive_fg: Option<gdk::RGBA>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1501,7 +1502,7 @@ fn theme_from_file(path: &PathBuf) -> Option<Theme> {
     })
 }
 
-fn rgba(hex: &str) -> gdk::RGBA {
+pub(crate) fn rgba(hex: &str) -> gdk::RGBA {
     let hex = hex.trim_start_matches('#');
     let (r, g, b) = match hex.len() {
         6 => {
@@ -1757,7 +1758,7 @@ fn terminal_has_running_process(terminal: &Terminal) -> bool {
         .any(|comm| !comm.is_empty() && !shell_names.contains(&comm))
 }
 
-fn terminal_tty_name(terminal: &Terminal) -> Option<String> {
+pub(crate) fn terminal_tty_name(terminal: &Terminal) -> Option<String> {
     let pty = terminal.pty()?;
     let fd = pty.fd().as_raw_fd();
     platform::pty_slave_name(fd)
@@ -3012,7 +3013,7 @@ fn focus_previous_tab(notebook: &gtk::Notebook, closed_index: u32) {
     focus_terminal_in_page(notebook, target);
 }
 
-fn focus_terminal_in_page(notebook: &gtk::Notebook, page: u32) {
+pub(crate) fn focus_terminal_in_page(notebook: &gtk::Notebook, page: u32) {
     if let Some(child) = notebook.nth_page(Some(page)) {
         if let Some(terminal) = find_terminal_in_widget(&child) {
             terminal.grab_focus();
@@ -3133,7 +3134,7 @@ fn stop_dev_command(name: &str, running: &RunningProcesses) {
     save_dev_pids(&map);
 }
 
-fn show_error_dialog(window: &gtk::Window, message: &str) {
+pub(crate) fn show_error_dialog(window: &gtk::Window, message: &str) {
     let dialog = gtk::Dialog::new();
     dialog.set_title(Some("Error"));
     dialog.set_modal(true);

@@ -75,6 +75,18 @@ pub fn xterm_256_color(idx: u8) -> u32 {
     (gray << 16) | (gray << 8) | gray
 }
 
+#[derive(Clone, Debug)]
+pub struct ImagePlacement {
+    pub id: u64,
+    /// Absolute row index in primary history (`scrollback.len() + row`).
+    pub abs_row: isize,
+    pub col: usize,
+    pub cols: usize,
+    pub rows: usize,
+    pub file_path: Option<String>,
+    pub inline_bytes: Option<Arc<Vec<u8>>>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SavedCursor {
     row: usize,
@@ -83,6 +95,9 @@ struct SavedCursor {
     bg: u32,
     flags: u16,
 }
+
+const MAX_IMAGE_PLACEMENTS: usize = 48;
+const MAX_INLINE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct TermGrid {
     pub cols: usize,
@@ -122,6 +137,11 @@ pub struct TermGrid {
     alt_saved_cursor: SavedCursor,
     // Pending responses to write back to PTY (e.g. DSR CSI 6n)
     pub pending_responses: Vec<u8>,
+    // Kitty Graphics Protocol image placements (bounded LRU)
+    pub images: Vec<ImagePlacement>,
+    next_image_id: u64,
+    kitty_chunk_params: String,
+    kitty_chunk_payload: Vec<u8>,
 }
 
 impl TermGrid {
@@ -174,6 +194,10 @@ impl TermGrid {
                 flags: 0,
             },
             pending_responses: Vec::new(),
+            images: Vec::new(),
+            next_image_id: 1,
+            kitty_chunk_params: String::new(),
+            kitty_chunk_payload: Vec::new(),
         }
     }
 
@@ -211,6 +235,158 @@ impl TermGrid {
         self.last_char = ' ';
         self.selection = None;
         self.cells.fill(Cell::default());
+        self.images.clear();
+        self.kitty_chunk_params.clear();
+        self.kitty_chunk_payload.clear();
+        self.dirty = true;
+    }
+
+    /// Returns images currently intersecting the visible viewport, with viewport-relative `(row_f, col)`.
+    pub fn visible_images(&self) -> Vec<(u64, isize, usize, usize, usize, Option<String>, Option<Arc<Vec<u8>>>)> {
+        if self.alt_screen || self.images.is_empty() {
+            return Vec::new();
+        }
+        let vp_top = (self.scrollback.len() as isize) - (self.scroll_offset as isize);
+        let vp_bot = vp_top + (self.rows as isize);
+        let mut out = Vec::new();
+        for img in &self.images {
+            let img_bot = img.abs_row + (img.rows as isize);
+            if img_bot > vp_top && img.abs_row < vp_bot {
+                out.push((
+                    img.id,
+                    img.abs_row - vp_top,
+                    img.col,
+                    img.cols,
+                    img.rows,
+                    img.file_path.clone(),
+                    img.inline_bytes.clone(),
+                ));
+            }
+        }
+        out
+    }
+
+    pub fn handle_kitty_apc(&mut self, raw: &[u8]) {
+        // Strip leading 'G'
+        let body = match raw.strip_prefix(b"G") {
+            Some(b) => b,
+            None => return,
+        };
+        let (hdr_bytes, payload_bytes) = match body.iter().position(|&b| b == b';') {
+            Some(pos) => (&body[..pos], &body[pos + 1..]),
+            None => (body, &[][..]),
+        };
+        let hdr_str = std::str::from_utf8(hdr_bytes).unwrap_or("");
+
+        let mut action = 'T';
+        let mut transmission = 'd';
+        let mut cols: usize = 0;
+        let mut rows: usize = 0;
+        let mut more = false;
+        let mut quiet: u8 = 0;
+        let mut move_cursor = true;
+
+        let effective_hdr = if !self.kitty_chunk_params.is_empty() && hdr_str.trim().is_empty() {
+            self.kitty_chunk_params.clone()
+        } else {
+            if !hdr_str.is_empty() && self.kitty_chunk_params.is_empty() {
+                hdr_str.to_string()
+            } else if !self.kitty_chunk_params.is_empty() {
+                // Continuation chunk may only contain m=0 or m=1
+                for kv in hdr_str.split(',') {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        if k == "m" && v == "1" {
+                            more = true;
+                        }
+                    }
+                }
+                self.kitty_chunk_params.clone()
+            } else {
+                String::new()
+            }
+        };
+
+        for kv in effective_hdr.split(',') {
+            if let Some((k, v)) = kv.split_once('=') {
+                match k {
+                    "a" => action = v.chars().next().unwrap_or('T'),
+                    "t" => transmission = v.chars().next().unwrap_or('d'),
+                    "c" => cols = v.parse().unwrap_or(0),
+                    "r" => rows = v.parse().unwrap_or(0),
+                    "m" => {
+                        if hdr_str == effective_hdr {
+                            more = v == "1";
+                        }
+                    }
+                    "q" => quiet = v.parse().unwrap_or(0),
+                    "C" => move_cursor = v != "1",
+                    _ => {}
+                }
+            }
+        }
+
+        if action == 'd' {
+            self.images.clear();
+            self.kitty_chunk_params.clear();
+            self.kitty_chunk_payload.clear();
+            self.dirty = true;
+            return;
+        }
+
+        if self.kitty_chunk_params.is_empty() && more {
+            self.kitty_chunk_params = hdr_str.to_string();
+        }
+        if self.kitty_chunk_payload.len() + payload_bytes.len() <= MAX_INLINE_IMAGE_BYTES * 2 {
+            self.kitty_chunk_payload.extend_from_slice(payload_bytes);
+        }
+        if more {
+            return;
+        }
+
+        let b64 = std::mem::take(&mut self.kitty_chunk_payload);
+        self.kitty_chunk_params.clear();
+        let decoded = decode_base64(&b64);
+        if decoded.is_empty() || decoded.len() > MAX_INLINE_IMAGE_BYTES {
+            return;
+        }
+
+        let (file_path, inline_bytes) = if transmission == 'f' || transmission == 't' {
+            match String::from_utf8(decoded) {
+                Ok(p) if !p.is_empty() => (Some(p), None),
+                _ => return,
+            }
+        } else {
+            (None, Some(Arc::new(decoded)))
+        };
+
+        let img_cols = if cols > 0 { cols.min(self.cols) } else { 16.min(self.cols) };
+        let img_rows = if rows > 0 { rows.min(self.rows) } else { 4.min(self.rows) };
+        let abs_row = self.scrollback.len() as isize + self.cur_row as isize;
+        let col = self.cur_col;
+
+        let id = self.next_image_id;
+        self.next_image_id = self.next_image_id.wrapping_add(1).max(1);
+
+        if self.images.len() >= MAX_IMAGE_PLACEMENTS {
+            self.images.remove(0);
+        }
+        self.images.push(ImagePlacement {
+            id,
+            abs_row,
+            col,
+            cols: img_cols,
+            rows: img_rows,
+            file_path,
+            inline_bytes,
+        });
+
+        if move_cursor {
+            self.cur_col = (self.cur_col + img_cols).min(self.cols.saturating_sub(1));
+        }
+        if quiet == 0 {
+            let ok = format!("\x1b_Gi={};OK\x1b\\", id);
+            self.pending_responses.extend_from_slice(ok.as_bytes());
+        }
         self.dirty = true;
     }
 
@@ -414,6 +590,10 @@ impl TermGrid {
                 let line = self.cells[start..start + self.cols].to_vec();
                 if self.scrollback.len() >= self.max_scrollback {
                     self.scrollback.pop_front();
+                    for img in &mut self.images {
+                        img.abs_row -= 1;
+                    }
+                    self.images.retain(|img| img.abs_row + (img.rows as isize) > 0);
                 }
                 self.scrollback.push_back(line);
             }
@@ -1145,6 +1325,7 @@ impl PtySession {
         let alive_t = Arc::clone(&alive);
         thread::spawn(move || {
             let mut parser = Parser::new();
+            let mut apc = KittyApcScanner::new();
             let mut buf = [0u8; 8192];
             while alive_t.load(Ordering::Relaxed) {
                 let mut pfd = libc::pollfd {
@@ -1172,9 +1353,7 @@ impl PtySession {
                     }
                     let (resp, in_sync) = {
                         let mut g = grid_t.lock().unwrap();
-                        for &b in &buf[..n as usize] {
-                            parser.advance(&mut *g, b);
-                        }
+                        feed_pty_bytes(&mut parser, &mut apc, &mut g, &buf[..n as usize]);
                         (std::mem::take(&mut g.pending_responses), g.sync_output)
                     };
                     if !resp.is_empty() {
@@ -1290,6 +1469,103 @@ impl Drop for PtySession {
     }
 }
 
+pub struct KittyApcScanner {
+    state: u8, // 0=normal, 1=saw ESC, 2=in APC, 3=in APC saw ESC
+    buf: Vec<u8>,
+}
+
+impl KittyApcScanner {
+    pub fn new() -> Self {
+        Self {
+            state: 0,
+            buf: Vec::new(),
+        }
+    }
+}
+
+pub fn feed_pty_bytes(
+    parser: &mut Parser,
+    apc: &mut KittyApcScanner,
+    grid: &mut TermGrid,
+    bytes: &[u8],
+) {
+    for &b in bytes {
+        match apc.state {
+            0 => {
+                if b == 0x1b {
+                    apc.state = 1;
+                } else {
+                    parser.advance(grid, b);
+                }
+            }
+            1 => {
+                if b == b'_' {
+                    apc.state = 2;
+                    apc.buf.clear();
+                } else {
+                    apc.state = 0;
+                    parser.advance(grid, 0x1b);
+                    if b == 0x1b {
+                        apc.state = 1;
+                    } else {
+                        parser.advance(grid, b);
+                    }
+                }
+            }
+            2 => {
+                if b == 0x1b {
+                    apc.state = 3;
+                } else if b == 0x07 {
+                    // BEL terminator fallback
+                    let payload = std::mem::take(&mut apc.buf);
+                    apc.state = 0;
+                    grid.handle_kitty_apc(&payload);
+                } else if apc.buf.len() < MAX_INLINE_IMAGE_BYTES * 2 {
+                    apc.buf.push(b);
+                }
+            }
+            3 => {
+                if b == b'\\' {
+                    let payload = std::mem::take(&mut apc.buf);
+                    apc.state = 0;
+                    grid.handle_kitty_apc(&payload);
+                } else {
+                    if apc.buf.len() + 2 < MAX_INLINE_IMAGE_BYTES * 2 {
+                        apc.buf.push(0x1b);
+                        apc.buf.push(b);
+                    }
+                    apc.state = 2;
+                }
+            }
+            _ => apc.state = 0,
+        }
+    }
+}
+
+fn decode_base64(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for &b in input {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => continue,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1339,5 +1615,27 @@ mod tests {
         }
         assert_eq!(g.cells[8].ch, 'X' as u32);
         assert_eq!(g.cells[0].ch, 'Y' as u32);
+    }
+
+    #[test]
+    fn kitty_graphics_file_and_delete() {
+        let mut g = TermGrid::new(40, 10, 50);
+        let mut p = Parser::new();
+        let mut apc = KittyApcScanner::new();
+        // base64("/tmp/a.jpg") = "L3RtcC9hLmpwZw=="
+        feed_pty_bytes(
+            &mut p,
+            &mut apc,
+            &mut g,
+            b"\x1b_Ga=T,t=f,f=100,c=16,r=4,q=2;L3RtcC9hLmpwZw==\x1b\\Hello",
+        );
+        assert_eq!(g.images.len(), 1);
+        assert_eq!(g.images[0].file_path.as_deref(), Some("/tmp/a.jpg"));
+        assert_eq!(g.images[0].cols, 16);
+        assert_eq!(g.images[0].rows, 4);
+        assert_eq!(g.cells[16].ch, 'H' as u32);
+
+        feed_pty_bytes(&mut p, &mut apc, &mut g, b"\x1b_Ga=d\x1b\\");
+        assert!(g.images.is_empty());
     }
 }

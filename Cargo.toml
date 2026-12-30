@@ -12,7 +12,7 @@ libc = "0.2"
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 gtk4 = "0.10"
 vte4 = "0.9"
-glib = "0.20"
+glib = "0.21"
 clap = { version = "4.5", features = ["derive"] }
 aes-gcm = "0.10"
 sha2 = "0.10"

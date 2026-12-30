@@ -85,6 +85,22 @@ unsafe extern "C" {
         sel_r1: i32,
         sel_c1: i32,
     );
+    fn tm_draw_image(
+        cg_ctx: *mut c_void,
+        img_id: u64,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        clip_x: f64,
+        clip_y: f64,
+        clip_w: f64,
+        clip_h: f64,
+        path_ptr: *const u8,
+        path_len: usize,
+        data_ptr: *const u8,
+        data_len: usize,
+    );
     fn tm_show_context_menu(
         win_id: u32,
         pane_id: u32,
@@ -2304,7 +2320,7 @@ pub extern "C" fn tm_on_draw(win_id: u32, cg_ctx: *mut c_void, width: f64, heigh
         for (pid, pr_raw) in &pane_rects {
             let pr = &Rect { x: pr_raw.x + in_dx, y: pr_raw.y, w: pr_raw.w, h: pr_raw.h };
             if let Some(sess) = app.panes.get(pid) {
-                let (cols, rows, cur_r, cur_c, cur_vis, read_only, sel) = {
+                let (cols, rows, cur_r, cur_c, cur_vis, read_only, sel, vis_imgs) = {
                     let g = sess.grid.lock().unwrap();
                     g.snapshot_viewport(&mut app.scratch_cells);
                     (
@@ -2315,6 +2331,7 @@ pub extern "C" fn tm_on_draw(win_id: u32, cg_ctx: *mut c_void, width: f64, heigh
                         g.cursor_visible && g.scroll_offset == 0,
                         g.read_only,
                         g.selection,
+                        g.visible_images(),
                     )
                 };
                 let (sr0, sc0, sr1, sc1) = sel
@@ -2345,6 +2362,36 @@ pub extern "C" fn tm_on_draw(win_id: u32, cg_ctx: *mut c_void, width: f64, heigh
                         sr1,
                         sc1,
                     );
+                    for (img_id, row_off, col, icols, irows, fpath, ibytes) in &vis_imgs {
+                        let ix = pr.x + PANE_PAD_X + (*col as f64) * cw;
+                        let iy = pr.y + PANE_PAD_TOP + (*row_off as f64) * ch;
+                        let iw = (*icols as f64) * cw;
+                        let ih = (*irows as f64) * ch;
+                        let (pp, pl) = fpath
+                            .as_ref()
+                            .map(|s| (s.as_ptr(), s.len()))
+                            .unwrap_or((std::ptr::null(), 0));
+                        let (dp, dl) = ibytes
+                            .as_ref()
+                            .map(|v| (v.as_ptr(), v.len()))
+                            .unwrap_or((std::ptr::null(), 0));
+                        tm_draw_image(
+                            cg_ctx,
+                            *img_id,
+                            ix,
+                            iy,
+                            iw,
+                            ih,
+                            pr.x,
+                            pr.y,
+                            pr.w,
+                            pr.h,
+                            pp,
+                            pl,
+                            dp,
+                            dl,
+                        );
+                    }
                 }
                 if read_only {
                     let bx = pr.x + pr.w - 78.0;
