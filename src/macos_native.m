@@ -3,6 +3,7 @@
 #import <CoreText/CoreText.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Security/Security.h>
 #import <objc/runtime.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -33,6 +34,11 @@ extern void tm_on_menu_action(uint32_t win_id, uint32_t pane_id, int32_t action_
 extern void tm_on_tab_menu_action(uint32_t win_id, uint32_t tab_idx, uint32_t pane_id, int32_t action_id);
 extern void tm_on_inline_rename_commit(uint32_t win_id, uint32_t tab_idx, uint32_t pane_id,
                                        bool is_pane, const uint8_t *utf8, size_t len);
+extern void tm_on_manager_action(uint32_t win_id, int32_t action,
+                                 const uint8_t *a_ptr, size_t a_len,
+                                 const uint8_t *b_ptr, size_t b_len,
+                                 const uint8_t *c_ptr, size_t c_len,
+                                 const uint8_t *d_ptr, size_t d_len);
 extern void tm_on_window_close(uint32_t win_id);
 extern void tm_on_app_terminate(void);
 extern void tm_on_tick(void);
@@ -1769,4 +1775,427 @@ bool tm_hit_test_other_window(uint32_t src_win_id, uint32_t *out_win_id, double 
         }
     }
     return false;
+}
+
+// -----------------------------------------------------------------------------
+// Apple Keychain Password Store (Security.framework — zero plaintext on disk)
+// -----------------------------------------------------------------------------
+
+static NSString * const kTmKeychainService = @"io.termilyon.passwords";
+
+bool tm_keychain_set(const uint8_t *label_ptr, size_t label_len,
+                     const uint8_t *secret_ptr, size_t secret_len) {
+    @autoreleasepool {
+        if (!label_ptr || label_len == 0 || !secret_ptr || secret_len == 0) return false;
+        NSString *acct = [[NSString alloc] initWithBytes:label_ptr length:label_len encoding:NSUTF8StringEncoding];
+        NSData *data = [NSData dataWithBytes:secret_ptr length:secret_len];
+        if (!acct || !data) return false;
+
+        NSDictionary *delQuery = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kTmKeychainService,
+            (__bridge id)kSecAttrAccount: acct,
+        };
+        SecItemDelete((__bridge CFDictionaryRef)delQuery);
+
+        NSDictionary *addQuery = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kTmKeychainService,
+            (__bridge id)kSecAttrAccount: acct,
+            (__bridge id)kSecValueData: data,
+            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleWhenUnlocked,
+        };
+        OSStatus st = SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
+        return st == errSecSuccess;
+    }
+}
+
+size_t tm_keychain_get(const uint8_t *label_ptr, size_t label_len,
+                       uint8_t *out_buf, size_t cap) {
+    @autoreleasepool {
+        if (!label_ptr || label_len == 0 || !out_buf || cap == 0) return 0;
+        NSString *acct = [[NSString alloc] initWithBytes:label_ptr length:label_len encoding:NSUTF8StringEncoding];
+        if (!acct) return 0;
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kTmKeychainService,
+            (__bridge id)kSecAttrAccount: acct,
+            (__bridge id)kSecReturnData: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+        };
+        CFTypeRef res = NULL;
+        OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)query, &res);
+        if (st != errSecSuccess || !res) return 0;
+        NSData *data = (__bridge_transfer NSData *)res;
+        size_t n = data.length;
+        if (n > cap) n = cap;
+        memcpy(out_buf, data.bytes, n);
+        return n;
+    }
+}
+
+bool tm_keychain_delete(const uint8_t *label_ptr, size_t label_len) {
+    @autoreleasepool {
+        if (!label_ptr || label_len == 0) return false;
+        NSString *acct = [[NSString alloc] initWithBytes:label_ptr length:label_len encoding:NSUTF8StringEncoding];
+        if (!acct) return false;
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kTmKeychainService,
+            (__bridge id)kSecAttrAccount: acct,
+        };
+        OSStatus st = SecItemDelete((__bridge CFDictionaryRef)query);
+        return st == errSecSuccess || st == errSecItemNotFound;
+    }
+}
+
+size_t tm_keychain_list(uint8_t *out_buf, size_t cap) {
+    @autoreleasepool {
+        if (!out_buf || cap == 0) return 0;
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kTmKeychainService,
+            (__bridge id)kSecReturnAttributes: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
+        };
+        CFTypeRef res = NULL;
+        OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)query, &res);
+        if (st != errSecSuccess || !res) return 0;
+        NSArray *items = (__bridge_transfer NSArray *)res;
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        for (NSDictionary *d in items) {
+            NSString *a = d[(__bridge id)kSecAttrAccount];
+            if ([a isKindOfClass:[NSString class]] && a.length > 0) {
+                [names addObject:a];
+            }
+        }
+        [names sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+        NSString *joined = [names componentsJoinedByString:@"\n"];
+        const char *u = [joined UTF8String];
+        if (!u) return 0;
+        size_t n = strlen(u);
+        if (n > cap) n = cap;
+        memcpy(out_buf, u, n);
+        return n;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Lazy Dark-Glass NSPanel for SSH Servers (mode 0) & Keychain Passwords (mode 1)
+// Allocated on demand and fully released on close -> 0 KB idle RAM!
+// -----------------------------------------------------------------------------
+
+@interface TmManagerPanel : NSPanel
+@property (nonatomic, copy) void (^onEscape)(void);
+@end
+
+@implementation TmManagerPanel
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (void)cancelOperation:(id)sender {
+    (void)sender;
+    if (self.onEscape) self.onEscape();
+}
+@end
+
+@interface TmManagerController : NSObject <NSWindowDelegate>
+@property (nonatomic, strong) TmManagerPanel *panel;
+@property (nonatomic, assign) uint32_t winId;
+@property (nonatomic, assign) int32_t mode; // 0 = SSH, 1 = Passwords
+@property (nonatomic, strong) NSView *listContainer;
+@property (nonatomic, strong) NSTextField *fieldA;
+@property (nonatomic, strong) NSTextField *fieldB;
+@property (nonatomic, strong) NSTextField *fieldC;
+@property (nonatomic, strong) NSTextField *fieldD;
+@property (nonatomic, strong) NSSecureTextField *secretField;
+@property (nonatomic, strong) NSMutableArray<NSArray<NSString *> *> *rows;
+@end
+
+static TmManagerController *g_manager_ctrl = nil;
+
+static void tm_emit_mgr(uint32_t wid, int32_t act, NSString *a, NSString *b, NSString *c, NSString *d) {
+    const char *ua = a ? [a UTF8String] : "";
+    const char *ub = b ? [b UTF8String] : "";
+    const char *uc = c ? [c UTF8String] : "";
+    const char *ud = d ? [d UTF8String] : "";
+    tm_on_manager_action(wid, act,
+        (const uint8_t *)ua, strlen(ua),
+        (const uint8_t *)ub, strlen(ub),
+        (const uint8_t *)uc, strlen(uc),
+        (const uint8_t *)ud, strlen(ud));
+}
+
+static NSTextField *tm_make_dark_field(NSRect frame, NSString *placeholder, BOOL secure) {
+    NSTextField *tf = secure ? [[NSSecureTextField alloc] initWithFrame:frame]
+                             : [[NSTextField alloc] initWithFrame:frame];
+    tf.placeholderString = placeholder;
+    tf.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
+    tf.textColor = [NSColor colorWithWhite:0.93 alpha:1.0];
+    tf.backgroundColor = [NSColor colorWithSRGBRed:0.12 green:0.14 blue:0.17 alpha:0.95];
+    tf.drawsBackground = YES;
+    tf.bordered = YES;
+    tf.bezeled = YES;
+    tf.bezelStyle = NSTextFieldRoundedBezel;
+    tf.focusRingType = NSFocusRingTypeExterior;
+    return tf;
+}
+
+@implementation TmManagerController
+
+- (void)closePanel {
+    uint32_t wid = self.winId;
+    if (self.panel) {
+        [self.panel orderOut:nil];
+        [self.panel close];
+        self.panel = nil;
+    }
+    g_manager_ctrl = nil;
+    NSWindow *parent = g_windows[@(wid)];
+    if (parent) {
+        [parent makeKeyAndOrderFront:nil];
+    }
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    uint32_t wid = self.winId;
+    self.panel = nil;
+    g_manager_ctrl = nil;
+    NSWindow *parent = g_windows[@(wid)];
+    if (parent) {
+        [parent makeKeyAndOrderFront:nil];
+    }
+}
+
+- (void)rebuildRows:(NSString *)itemsTsv {
+    for (NSView *sub in [self.listContainer.subviews copy]) {
+        [sub removeFromSuperview];
+    }
+    self.rows = [NSMutableArray array];
+    NSArray<NSString *> *lines = [itemsTsv componentsSeparatedByString:@"\n"];
+    for (NSString *ln in lines) {
+        if (ln.length == 0) continue;
+        [self.rows addObject:[ln componentsSeparatedByString:@"\t"]];
+    }
+
+    CGFloat w = self.listContainer.bounds.size.width;
+    CGFloat rowH = 38.0;
+    CGFloat totalH = fmax(self.listContainer.superview.bounds.size.height, self.rows.count * rowH + 8.0);
+    self.listContainer.frame = NSMakeRect(0, 0, w, totalH);
+
+    if (self.rows.count == 0) {
+        NSString *emptyMsg = (self.mode == 0)
+            ? @"No saved SSH servers yet. Add one below."
+            : @"No saved Keychain passwords yet. Add one below.";
+        NSTextField *lbl = [NSTextField labelWithString:emptyMsg];
+        lbl.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
+        lbl.textColor = [NSColor colorWithWhite:0.55 alpha:1.0];
+        lbl.alignment = NSTextAlignmentCenter;
+        lbl.frame = NSMakeRect(12, totalH - 96, w - 24, 22);
+        [self.listContainer addSubview:lbl];
+        return;
+    }
+
+    for (NSUInteger i = 0; i < self.rows.count; i++) {
+        NSArray<NSString *> *cols = self.rows[i];
+        CGFloat ry = totalH - (i + 1) * rowH - 4.0;
+        NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(8, ry, w - 16, rowH - 4.0)];
+        row.wantsLayer = YES;
+        row.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.05].CGColor;
+        row.layer.cornerRadius = 8.0;
+        row.layer.borderWidth = 1.0;
+        row.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.08].CGColor;
+
+        NSString *primary = cols.count > 0 ? cols[0] : @"";
+        NSTextField *nameLbl = [NSTextField labelWithString:primary];
+        nameLbl.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
+        nameLbl.textColor = [NSColor colorWithWhite:0.93 alpha:1.0];
+        nameLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+
+        if (self.mode == 0) {
+            NSString *host = cols.count > 1 ? cols[1] : @"";
+            NSString *user = cols.count > 2 ? cols[2] : @"";
+            NSString *port = cols.count > 3 ? cols[3] : @"22";
+            NSString *sub = user.length > 0
+                ? [NSString stringWithFormat:@"%@@%@:%@", user, host, port]
+                : [NSString stringWithFormat:@"%@:%@", host, port];
+            nameLbl.frame = NSMakeRect(12, 16, w - 160, 16);
+            NSTextField *subLbl = [NSTextField labelWithString:sub];
+            subLbl.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+            subLbl.textColor = [NSColor colorWithWhite:0.58 alpha:1.0];
+            subLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+            subLbl.frame = NSMakeRect(12, 2, w - 160, 14);
+            [row addSubview:subLbl];
+        } else {
+            nameLbl.frame = NSMakeRect(12, 8, w - 160, 18);
+        }
+        [row addSubview:nameLbl];
+
+        NSButton *actBtn = [NSButton buttonWithTitle:(self.mode == 0 ? @"Connect" : @"Send")
+                                              target:self
+                                              action:@selector(handleRowAction:)];
+        actBtn.tag = (NSInteger)i;
+        actBtn.bezelStyle = NSBezelStyleRounded;
+        actBtn.controlSize = NSControlSizeSmall;
+        actBtn.frame = NSMakeRect(w - 134, 6, 76, 22);
+        [row addSubview:actBtn];
+
+        NSButton *delBtn = [NSButton buttonWithTitle:@"×"
+                                              target:self
+                                              action:@selector(handleRowDelete:)];
+        delBtn.tag = (NSInteger)i;
+        delBtn.bezelStyle = NSBezelStyleRounded;
+        delBtn.controlSize = NSControlSizeSmall;
+        delBtn.frame = NSMakeRect(w - 52, 6, 28, 22);
+        [row addSubview:delBtn];
+
+        [self.listContainer addSubview:row];
+    }
+}
+
+- (void)handleRowAction:(NSButton *)sender {
+    NSUInteger idx = (NSUInteger)sender.tag;
+    if (idx >= self.rows.count) return;
+    NSArray<NSString *> *cols = self.rows[idx];
+    uint32_t wid = self.winId;
+    int32_t mode = self.mode;
+    NSString *a = cols.count > 0 ? cols[0] : @"";
+    NSString *b = cols.count > 1 ? cols[1] : @"";
+    NSString *c = cols.count > 2 ? cols[2] : @"";
+    NSString *d = cols.count > 3 ? cols[3] : @"22";
+    [self closePanel];
+    if (mode == 0) {
+        tm_emit_mgr(wid, 1, a, b, c, d);
+    } else {
+        tm_emit_mgr(wid, 11, a, @"", @"", @"");
+    }
+}
+
+- (void)handleRowDelete:(NSButton *)sender {
+    NSUInteger idx = (NSUInteger)sender.tag;
+    if (idx >= self.rows.count) return;
+    NSString *name = self.rows[idx].count > 0 ? self.rows[idx][0] : @"";
+    tm_emit_mgr(self.winId, self.mode == 0 ? 3 : 13, name, @"", @"", @"");
+}
+
+- (void)handleAdd:(id)sender {
+    (void)sender;
+    if (self.mode == 0) {
+        NSString *name = [self.fieldA.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *host = [self.fieldB.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *user = [self.fieldC.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *port = [self.fieldD.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (host.length == 0) return;
+        if (name.length == 0) name = host;
+        if (port.length == 0) port = @"22";
+        self.fieldA.stringValue = @"";
+        self.fieldB.stringValue = @"";
+        self.fieldC.stringValue = @"";
+        self.fieldD.stringValue = @"22";
+        tm_emit_mgr(self.winId, 2, name, host, user, port);
+    } else {
+        NSString *label = [self.fieldA.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *secret = self.secretField.stringValue;
+        if (label.length == 0 || secret.length == 0) return;
+        self.fieldA.stringValue = @"";
+        self.secretField.stringValue = @"";
+        tm_emit_mgr(self.winId, 12, label, secret, @"", @"");
+    }
+}
+
+@end
+
+void tm_show_manager_panel(uint32_t win_id, int32_t mode, const uint8_t *items_ptr, size_t items_len) {
+    @autoreleasepool {
+        NSString *tsv = (items_ptr && items_len > 0)
+            ? [[NSString alloc] initWithBytes:items_ptr length:items_len encoding:NSUTF8StringEncoding]
+            : @"";
+
+        if (g_manager_ctrl && g_manager_ctrl.panel && g_manager_ctrl.mode == mode && g_manager_ctrl.winId == win_id) {
+            [g_manager_ctrl rebuildRows:tsv];
+            [g_manager_ctrl.panel makeKeyAndOrderFront:nil];
+            return;
+        }
+        if (g_manager_ctrl) {
+            [g_manager_ctrl closePanel];
+        }
+
+        NSWindow *parent = g_windows[@(win_id)];
+        CGFloat pw = (mode == 0) ? 480.0 : 440.0;
+        CGFloat ph = (mode == 0) ? 360.0 : 330.0;
+        NSRect pf = parent ? [parent frame] : [[NSScreen mainScreen] visibleFrame];
+        NSRect rect = NSMakeRect(
+            round(pf.origin.x + (pf.size.width - pw) * 0.5),
+            round(pf.origin.y + (pf.size.height - ph) * 0.5),
+            pw, ph
+        );
+
+        TmManagerController *ctrl = [[TmManagerController alloc] init];
+        ctrl.winId = win_id;
+        ctrl.mode = mode;
+
+        TmManagerPanel *panel = [[TmManagerPanel alloc]
+            initWithContentRect:rect
+                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView)
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        panel.titlebarAppearsTransparent = YES;
+        panel.title = (mode == 0) ? @"SSH Servers" : @"Passwords (Apple Keychain)";
+        panel.backgroundColor = [NSColor colorWithSRGBRed:16.0/255.0 green:18.0/255.0 blue:21.0/255.0 alpha:0.96];
+        panel.floatingPanel = YES;
+        panel.releasedWhenClosed = NO;
+        panel.delegate = ctrl;
+        __weak TmManagerController *wctrl = ctrl;
+        panel.onEscape = ^{ [wctrl closePanel]; };
+
+        NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, pw, ph)];
+        bg.material = NSVisualEffectMaterialHUDWindow;
+        bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        bg.state = NSVisualEffectStateActive;
+        panel.contentView = bg;
+
+        CGFloat formH = (mode == 0) ? 84.0 : 54.0;
+        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, formH + 8, pw, ph - formH - 42)];
+        scroll.drawsBackground = NO;
+        scroll.hasVerticalScroller = YES;
+        NSView *doc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, pw, ph - formH - 42)];
+        scroll.documentView = doc;
+        [bg addSubview:scroll];
+        ctrl.listContainer = doc;
+
+        NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(12, formH + 2, pw - 24, 1)];
+        sep.wantsLayer = YES;
+        sep.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.10].CGColor;
+        [bg addSubview:sep];
+
+        if (mode == 0) {
+            ctrl.fieldA = tm_make_dark_field(NSMakeRect(12, 46, 140, 24), @"Name (e.g. Prod)", NO);
+            ctrl.fieldB = tm_make_dark_field(NSMakeRect(158, 46, 200, 24), @"Host / IP", NO);
+            ctrl.fieldC = tm_make_dark_field(NSMakeRect(12, 14, 140, 24), @"User (optional)", NO);
+            ctrl.fieldD = tm_make_dark_field(NSMakeRect(158, 14, 70, 24), @"22", NO);
+            ctrl.fieldD.stringValue = @"22";
+            NSButton *addBtn = [NSButton buttonWithTitle:@"Add Server" target:ctrl action:@selector(handleAdd:)];
+            addBtn.bezelStyle = NSBezelStyleRounded;
+            addBtn.frame = NSMakeRect(pw - 112, 14, 100, 24);
+            [bg addSubview:ctrl.fieldA];
+            [bg addSubview:ctrl.fieldB];
+            [bg addSubview:ctrl.fieldC];
+            [bg addSubview:ctrl.fieldD];
+            [bg addSubview:addBtn];
+        } else {
+            ctrl.fieldA = tm_make_dark_field(NSMakeRect(12, 16, 150, 24), @"Label (e.g. sudo)", NO);
+            ctrl.secretField = (NSSecureTextField *)tm_make_dark_field(NSMakeRect(168, 16, 168, 24), @"Password / Passphrase", YES);
+            NSButton *addBtn = [NSButton buttonWithTitle:@"Save" target:ctrl action:@selector(handleAdd:)];
+            addBtn.bezelStyle = NSBezelStyleRounded;
+            addBtn.frame = NSMakeRect(pw - 96, 16, 84, 24);
+            [bg addSubview:ctrl.fieldA];
+            [bg addSubview:ctrl.secretField];
+            [bg addSubview:addBtn];
+        }
+
+        ctrl.panel = panel;
+        g_manager_ctrl = ctrl;
+        [ctrl rebuildRows:tsv];
+        [panel makeKeyAndOrderFront:nil];
+    }
 }

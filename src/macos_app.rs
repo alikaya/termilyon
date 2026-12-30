@@ -127,6 +127,26 @@ unsafe extern "C" {
         out_x: *mut f64,
         out_y: *mut f64,
     ) -> bool;
+    fn tm_keychain_set(
+        label_ptr: *const u8,
+        label_len: usize,
+        secret_ptr: *const u8,
+        secret_len: usize,
+    ) -> bool;
+    fn tm_keychain_get(
+        label_ptr: *const u8,
+        label_len: usize,
+        out_buf: *mut u8,
+        cap: usize,
+    ) -> usize;
+    fn tm_keychain_delete(label_ptr: *const u8, label_len: usize) -> bool;
+    fn tm_keychain_list(out_buf: *mut u8, cap: usize) -> usize;
+    fn tm_show_manager_panel(
+        win_id: u32,
+        mode: i32,
+        items_ptr: *const u8,
+        items_len: usize,
+    );
 }
 
 const TAB_BAR_H: f64 = 32.0;
@@ -224,6 +244,62 @@ impl AppConfig {
         }
         cfg
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SshServer {
+    name: String,
+    host: String,
+    #[serde(default)]
+    user: String,
+    #[serde(default = "default_ssh_port")]
+    port: String,
+}
+
+fn default_ssh_port() -> String {
+    "22".to_string()
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SshStore {
+    #[serde(default)]
+    servers: Vec<SshServer>,
+}
+
+fn ssh_store_path() -> Option<std::path::PathBuf> {
+    ProjectDirs::from("io", "termilyon", "termilyon").map(|d| d.data_local_dir().join("ssh_servers.toml"))
+}
+
+fn load_ssh_servers() -> Vec<SshServer> {
+    let Some(path) = ssh_store_path() else { return Vec::new() };
+    let Ok(text) = fs::read_to_string(path) else { return Vec::new() };
+    toml::from_str::<SshStore>(&text).map(|s| s.servers).unwrap_or_default()
+}
+
+fn save_ssh_servers(servers: &[SshServer]) {
+    let Some(path) = ssh_store_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(text) = toml::to_string_pretty(&SshStore { servers: servers.to_vec() }) {
+        let _ = fs::write(path, text);
+    }
+}
+
+fn open_ssh_manager(win_id: u32) {
+    let servers = load_ssh_servers();
+    let tsv: String = servers
+        .iter()
+        .map(|s| format!("{}\t{}\t{}\t{}", s.name, s.host, s.user, s.port))
+        .collect::<Vec<_>>()
+        .join("\n");
+    unsafe { tm_show_manager_panel(win_id, 0, tsv.as_ptr(), tsv.len()); }
+}
+
+fn open_password_manager(win_id: u32) {
+    let mut buf = vec![0u8; 32768];
+    let n = unsafe { tm_keychain_list(buf.as_mut_ptr(), buf.len()) };
+    unsafe { tm_show_manager_panel(win_id, 1, buf.as_ptr(), n); }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -3417,6 +3493,7 @@ pub extern "C" fn tm_on_mouse_up(win_id: u32, x: f64, y: f64) {
     }
 }
 
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tm_on_scroll(win_id: u32, x: f64, y: f64, dy: f64, mods: u64) {
     with_app(|app| {
@@ -3473,6 +3550,7 @@ pub extern "C" fn tm_on_key_down(
     let opt = (mods & OPT_MASK) != 0;
 
     let mut deferred_close: Option<u32> = None;
+    let mut deferred_manager: Option<(u32, i32)> = None;
     with_app(|app| {
         let focused = app
             .windows
@@ -3483,6 +3561,14 @@ pub extern "C" fn tm_on_key_down(
         // macOS Command shortcuts
         if cmd {
             match text.to_ascii_lowercase().as_str() {
+                "s" if shift => {
+                    deferred_manager = Some((win_id, 0));
+                    return;
+                }
+                "a" if shift => {
+                    deferred_manager = Some((win_id, 1));
+                    return;
+                }
                 "t" => {
                     app.add_new_tab(win_id);
                     return;
@@ -3677,6 +3763,105 @@ pub extern "C" fn tm_on_key_down(
     });
     if let Some(cwid) = deferred_close {
         unsafe { tm_close_window(cwid); }
+    }
+    if let Some((mwid, mode)) = deferred_manager {
+        if mode == 0 {
+            open_ssh_manager(mwid);
+        } else {
+            open_password_manager(mwid);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tm_on_manager_action(
+    win_id: u32,
+    action: i32,
+    a_ptr: *const u8,
+    a_len: usize,
+    b_ptr: *const u8,
+    b_len: usize,
+    c_ptr: *const u8,
+    c_len: usize,
+    d_ptr: *const u8,
+    d_len: usize,
+) {
+    let s = |p: *const u8, n: usize| -> String {
+        if p.is_null() || n == 0 {
+            return String::new();
+        }
+        unsafe { std::str::from_utf8(std::slice::from_raw_parts(p, n)).unwrap_or("").to_string() }
+    };
+    let a = s(a_ptr, a_len);
+    let b = s(b_ptr, b_len);
+    let c = s(c_ptr, c_len);
+    let d = s(d_ptr, d_len);
+
+    match action {
+        // SSH Connect -> write `ssh [-p port] [user@]host\n` to focused PTY
+        1 => {
+            let mut cmd = String::from("ssh");
+            if !d.is_empty() && d != "22" {
+                cmd.push_str(" -p ");
+                cmd.push_str(&d);
+            }
+            cmd.push(' ');
+            if !c.is_empty() {
+                cmd.push_str(&c);
+                cmd.push('@');
+            }
+            cmd.push_str(&b);
+            cmd.push('\n');
+            with_app(|app| {
+                if let Some(pid) = app.windows.get(&win_id).and_then(|ws| ws.current_tab()).map(|t| t.focused_pane) {
+                    if let Some(sess) = app.panes.get(&pid) {
+                        sess.write_bytes(cmd.as_bytes());
+                    }
+                }
+            });
+        }
+        // SSH Add
+        2 => {
+            let mut servers = load_ssh_servers();
+            servers.retain(|srv| srv.name != a);
+            servers.push(SshServer { name: a, host: b, user: c, port: if d.is_empty() { "22".into() } else { d } });
+            save_ssh_servers(&servers);
+            open_ssh_manager(win_id);
+        }
+        // SSH Delete
+        3 => {
+            let mut servers = load_ssh_servers();
+            servers.retain(|srv| srv.name != a);
+            save_ssh_servers(&servers);
+            open_ssh_manager(win_id);
+        }
+        // Keychain Password Send -> fetch directly from Apple Keychain, write to PTY, zero buffer
+        11 => {
+            let mut buf = vec![0u8; 4096];
+            let n = unsafe { tm_keychain_get(a.as_ptr(), a.len(), buf.as_mut_ptr(), buf.len()) };
+            if n > 0 {
+                with_app(|app| {
+                    if let Some(pid) = app.windows.get(&win_id).and_then(|ws| ws.current_tab()).map(|t| t.focused_pane) {
+                        if let Some(sess) = app.panes.get(&pid) {
+                            sess.write_bytes(&buf[..n]);
+                            sess.write_bytes(b"\n");
+                        }
+                    }
+                });
+            }
+            buf.fill(0);
+        }
+        // Keychain Password Save
+        12 => {
+            unsafe { tm_keychain_set(a.as_ptr(), a.len(), b.as_ptr(), b.len()); }
+            open_password_manager(win_id);
+        }
+        // Keychain Password Delete
+        13 => {
+            unsafe { tm_keychain_delete(a.as_ptr(), a.len()); }
+            open_password_manager(win_id);
+        }
+        _ => {}
     }
 }
 
@@ -3946,6 +4131,7 @@ pub extern "C" fn tm_on_menu_action(win_id: u32, pane_id: u32, action_id: i32) {
         unsafe { tm_close_window(cwid); }
     }
 }
+
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tm_on_app_terminate() {

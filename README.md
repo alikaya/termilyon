@@ -172,6 +172,8 @@ cargo run -- --theme-file /path/to/theme.toml
 - `Cmd+T`: new tab (auto-shows tab bar)
 - `Cmd+W`: close focused pane / tab
 - `Cmd+D` / `Cmd+Shift+D`: split horizontal / vertical
+- `Cmd+Shift+S`: SSH server manager (add / connect / delete)
+- `Cmd+Shift+A`: Password manager backed by Apple Keychain (save / send to terminal / delete, `0 KB` idle RAM)
 - `Cmd+1..9`, `Cmd+Shift+[/]`, `Ctrl+Tab`, `Ctrl+Shift+Tab`: switch tabs with horizontal swipe + tab bar peek
 - `Ctrl+Shift+Z`: reopen most recently closed tab or group sub-pane from memory
 - `Alt+Left/Right/Up/Down`: move focus between splits
