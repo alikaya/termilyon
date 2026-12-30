@@ -788,6 +788,15 @@ static CGImageRef tm_rasterize_icon_32(NSImage *src) {
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Termilyon"];
     [appMenu addItemWithTitle:@"Quit Termilyon" action:@selector(terminate:) keyEquivalent:@"q"];
     [appItem setSubmenu:appMenu];
+
+    NSMenuItem *editItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:editItem];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    [editItem setSubmenu:editMenu];
     [NSApp setMainMenu:mainMenu];
 
     tm_on_app_ready();
