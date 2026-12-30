@@ -12,9 +12,9 @@ Termilyon is a fast, ultra-low-RAM terminal emulator for **Linux** (GTK4 + VTE4)
 
 ![Switching tabs smoothly, middle-click closing and restoring with Ctrl+Shift+Z](docs/sessions.gif)
 
-**Live CLI workflows and dynamic titlebar** — automatic foreground task detection with live task names and colored icons in the titlebar, plus SSH, Git, and AI CLI session support.
+**SSH and password managers** — connect to a saved SSH server (`Cmd+Shift+S` / `Ctrl+Shift+S`) with live titlebar task icons, and inject a stored passphrase straight from Apple Keychain (`Cmd+Shift+A`) or the encrypted store (`Ctrl+Shift+A`) without touching the clipboard.
 
-![Dynamic titlebar task icons and live CLI workflows](docs/ssh.gif)
+![Connecting to a saved SSH server and sending a passphrase from Apple Keychain](docs/ssh.gif)
 
 ## Features
 
