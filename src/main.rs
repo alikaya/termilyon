@@ -1,4 +1,11 @@
+mod cli;
+mod drag;
+mod panel_menu;
+mod panels;
 mod session;
+mod tab_bar;
+mod tab_color;
+mod ui;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -13,7 +20,9 @@ use clap::Parser;
 use directories::ProjectDirs;
 use gtk4 as gtk;
 use gtk::gdk;
+use gtk::glib;
 use gtk::prelude::*;
+use panels::Side;
 use serde::{Deserialize, Serialize};
 use vte4::prelude::*;
 use vte4::{Format, PtyFlags, Terminal};
@@ -90,6 +99,20 @@ struct Config {
     // Oturum geri yüklenirken kendiliğinden başlatılacak programlar
     session_autorun: Vec<String>,
     session_autosave: bool,
+    look: Look,
+}
+
+// Ayarların [look] bölümü; hepsi isteğe bağlı ve kapalı başlar.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct Look {
+    autohide_tab_bar: bool,
+    capsule_tabs: bool,
+    panel_buttons: bool,
+    tab_preview: bool,
+    middle_click_close: bool,
+    dim_inactive_panels: bool,
+    animations: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +131,7 @@ struct RawConfig {
     secret: Option<String>,
     session_autorun: Option<Vec<String>>,
     session_autosave: Option<bool>,
+    look: Option<Look>,
 }
 
 #[derive(Debug, Parser)]
@@ -115,12 +139,15 @@ struct RawConfig {
 struct CliArgs {
     #[arg(long)]
     theme_file: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<cli::Command>,
 }
 
 #[derive(Debug, Clone)]
 struct KeyBindings {
     new_tab: KeyBinding,
     close_tab: KeyBinding,
+    reopen_tab: KeyBinding,
     rename_tab: KeyBinding,
     close_panel: KeyBinding,
     split_vertical: KeyBinding,
@@ -151,6 +178,7 @@ struct KeyBinding {
 struct RawKeyBindings {
     new_tab: Option<String>,
     close_tab: Option<String>,
+    reopen_tab: Option<String>,
     rename_tab: Option<String>,
     close_panel: Option<String>,
     split_vertical: Option<String>,
@@ -196,6 +224,7 @@ impl Config {
             secret: String::new(),
             session_autorun: ["claude", "nvim", "htop", "ssh"].map(String::from).to_vec(),
             session_autosave: true,
+            look: Look::default(),
         };
 
         if let Some(path) = config_path() {
@@ -242,6 +271,9 @@ impl Config {
                     if let Some(session_autorun) = raw.session_autorun {
                         config.session_autorun = session_autorun;
                     }
+                    if let Some(look) = raw.look {
+                        config.look = look;
+                    }
                     if let Some(session_autosave) = raw.session_autosave {
                         config.session_autosave = session_autosave;
                     }
@@ -268,30 +300,102 @@ fn resolve_theme_path(config_path: &PathBuf, theme_file: &str) -> Option<PathBuf
 }
 
 fn main() {
-    diag_log("=== main() STARTED ===");
     let args = CliArgs::parse();
+    if let Some(command) = args.command {
+        if let Err(err) = cli::send(command) {
+            eprintln!("termilyon: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let app = gtk::Application::new(
         Some("io.termilyon.app"),
         gtk::gio::ApplicationFlags::NON_UNIQUE,
     );
 
-    app.connect_activate(move |app| build_ui(app, &args));
-    app.run();
+    cli::listen();
+    app.connect_activate(move |app| {
+        build_window(app, args.theme_file.clone(), None);
+    });
+    // Argümanları clap okudu; GTK kendi seçeneklerini aramasın.
+    app.run_with_args::<&str>(&[]);
+    cli::stop_listening();
 }
 
-fn diag_log(msg: &str) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/termilyon_diag.txt") {
-        let _ = writeln!(f, "{msg}");
+// Dev komutlarının çalışan süreçleri; bütün pencerelerde ortaktır ve bir kez izlenir.
+fn dev_processes() -> RunningProcesses {
+    thread_local! {
+        static PROCESSES: RunningProcesses = watch_dev_processes();
     }
+    PROCESSES.with(Rc::clone)
 }
 
-fn build_ui(app: &gtk::Application, args: &CliArgs) {
+fn watch_dev_processes() -> RunningProcesses {
+    let running_processes: RunningProcesses = Rc::new(RefCell::new(HashMap::new()));
+    {
+        let mut running = running_processes.borrow_mut();
+        for entry in load_dev_pids() {
+            if process_is_running(entry.pid) {
+                running.insert(entry.name, RunningProcess { pid: entry.pid, child: None, started_at: std::time::Instant::now() });
+            }
+        }
+    }
+    // 2 saniyede bir çöken süreçleri tespit et
+    {
+        let running = running_processes.clone();
+        glib::timeout_add_seconds_local(2, move || {
+            let mut crashed = Vec::new();
+            let grace = std::time::Duration::from_secs(5);
+            {
+                let mut map = running.borrow_mut();
+                map.retain(|name, rp| {
+                    // Yeni başlatılan süreçlere grace period ver
+                    if rp.started_at.elapsed() < grace {
+                        return true;
+                    }
+                    if let Some(child) = rp.child.as_mut() {
+                        match child.try_wait() {
+                            Ok(None) => true, // hâlâ çalışıyor
+                            Ok(Some(status)) => {
+                                if !status.success() {
+                                    crashed.push(name.clone());
+                                }
+                                false // çıktı, map'ten kaldır
+                            }
+                            Err(_) => true, // kontrol edilemiyor, canlı say
+                        }
+                    } else {
+                        let alive = process_is_running(rp.pid);
+                        if !alive {
+                            crashed.push(name.clone());
+                        }
+                        alive
+                    }
+                });
+            }
+            if !crashed.is_empty() {
+                save_dev_pids(&running.borrow());
+                if let Some(ui) = ui::active() {
+                    let msg = format!("Command crashed: {}", crashed.join(", "));
+                    show_error_dialog(ui.window.upcast_ref(), &msg);
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    running_processes
+}
+
+// Yeni pencere açar. `content` verilirse ilk sekmede yeni terminal yerine o durur.
+fn build_window(
+    app: &gtk::Application,
+    theme_override: Option<PathBuf>,
+    content: Option<&gtk::Widget>,
+) -> ui::Ui {
     let config = Rc::new(RefCell::new(Config::load()));
     let tab_counter = Rc::new(Cell::new(1));
-    diag_log(&format!("=== build_ui started, dev_binding={:?}", config.borrow().keybindings.dev_manager));
 
-    if let Some(path) = args.theme_file.as_ref() {
+    if let Some(path) = theme_override.as_ref() {
         config.borrow_mut().theme_file = Some(path.clone());
     }
 
@@ -309,31 +413,70 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
     notebook.connect_switch_page(|notebook, _, page| {
         focus_terminal_in_page(notebook, page);
     });
-    window.set_child(Some(&notebook));
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&notebook));
+    window.set_child(Some(&overlay));
+    let ui = ui::Ui {
+        window: window.clone(),
+        overlay,
+        notebook: notebook.clone(),
+        config: config.clone(),
+        counter: tab_counter.clone(),
+        theme_override: theme_override.clone(),
+    };
+    ui::register(&ui);
+    drag::attach_handle(&ui);
+    let refresh_tab_bar = |notebook: &gtk::Notebook| {
+        if let Some(ui) = ui::of(notebook) {
+            tab_bar::refresh(&ui);
+        }
+    };
+    notebook.connect_page_added(move |notebook, _, _| refresh_tab_bar(notebook));
+    notebook.connect_page_removed(move |notebook, _, _| refresh_tab_bar(notebook));
+    {
+        // Süreç öbür pencereler için yaşamayı sürdürebilir; bu pencerenin programları kapansın.
+        let notebook = notebook.clone();
+        window.connect_unrealize(move |window| {
+            ui::unregister(window);
+            while notebook.n_pages() > 0 {
+                notebook.remove_page(Some(0));
+            }
+        });
+    }
 
     let theme = config
         .borrow()
         .theme_file
         .as_ref()
         .and_then(|path| theme_from_file(path));
-    let first_terminal = create_tab(&notebook, &config, &tab_counter);
+    let first_terminal = match content {
+        Some(content) => {
+            append_tab(&notebook, &config, &tab_counter, content);
+            find_terminal_in_widget(content)
+        }
+        None => Some(create_tab(&notebook, &config, &tab_counter)),
+    };
     {
         let cfg = config.borrow();
-        apply_tab_styles(&notebook, theme.as_ref(), Some(&first_terminal), Some(&cfg));
+        apply_tab_styles(&notebook, theme.as_ref(), first_terminal.as_ref(), Some(&cfg));
     }
     {
         let cfg = config.borrow();
         update_ssh_tab_indicators(&notebook, &cfg);
     }
     {
-        let notebook_ssh = notebook.clone();
+        let notebook_ssh = notebook.downgrade();
         let config_ssh = config.clone();
         glib::timeout_add_seconds_local(2, move || {
-            let cfg = config_ssh.borrow();
-            update_ssh_tab_indicators(&notebook_ssh, &cfg);
+            let Some(ui) = notebook_ssh.upgrade().and_then(|notebook| ui::of(&notebook)) else {
+                return glib::ControlFlow::Break;
+            };
+            update_ssh_tab_indicators(&ui.notebook, &config_ssh.borrow());
+            tab_bar::refresh(&ui);
             glib::ControlFlow::Continue
         });
     }
+    dev_processes();
     session::start_autosave(&window, &notebook, &config);
     {
         let notebook_close = notebook.clone();
@@ -392,68 +535,10 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
     let controller = gtk::EventControllerKey::new();
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     let notebook_clone = notebook.clone();
-    // Dev command manager — çalışan süreçleri tut
-    let running_processes: RunningProcesses = Rc::new(RefCell::new(HashMap::new()));
-    {
-        let mut running = running_processes.borrow_mut();
-        for entry in load_dev_pids() {
-            if process_is_running(entry.pid) {
-                running.insert(entry.name, RunningProcess { pid: entry.pid, child: None, started_at: std::time::Instant::now() });
-            }
-        }
-    }
-    // 2 saniyede bir çöken süreçleri tespit et
-    {
-        let running = running_processes.clone();
-        let window_weak = window.downgrade();
-        glib::timeout_add_seconds_local(2, move || {
-            let mut crashed = Vec::new();
-            let grace = std::time::Duration::from_secs(5);
-            {
-                let mut map = running.borrow_mut();
-                map.retain(|name, rp| {
-                    // Yeni başlatılan süreçlere grace period ver
-                    if rp.started_at.elapsed() < grace {
-                        return true;
-                    }
-                    if let Some(child) = rp.child.as_mut() {
-                        match child.try_wait() {
-                            Ok(None) => true, // hâlâ çalışıyor
-                            Ok(Some(status)) => {
-                                if !status.success() {
-                                    crashed.push(name.clone());
-                                }
-                                false // çıktı, map'ten kaldır
-                            }
-                            Err(_) => true, // kontrol edilemiyor, canlı say
-                        }
-                    } else {
-                        let alive = process_is_running(rp.pid);
-                        if !alive {
-                            crashed.push(name.clone());
-                        }
-                        alive
-                    }
-                });
-            }
-            if !crashed.is_empty() {
-                save_dev_pids(&running.borrow());
-                if let Some(win) = window_weak.upgrade() {
-                    let msg = format!("Command crashed: {}", crashed.join(", "));
-                    show_error_dialog(win.upcast_ref(), &msg);
-                }
-            }
-            glib::ControlFlow::Continue
-        });
-    }
-
     let config_clone = config.clone();
     let counter_clone = tab_counter.clone();
     let window_clone = window.clone();
-    let theme_override = args.theme_file.clone();
-    let running_processes_kb = running_processes.clone();
     controller.connect_key_pressed(move |controller, key, keycode, state| {
-        diag_log(&format!("KEY key={key:?} state={state:?}"));
         if config_clone.borrow().keybindings.new_tab.matches(key, state) {
             create_tab(&notebook_clone, &config_clone, &counter_clone);
             return gtk::glib::Propagation::Stop;
@@ -464,8 +549,15 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
             return gtk::glib::Propagation::Stop;
         }
 
+        if config_clone.borrow().keybindings.reopen_tab.matches(key, state) {
+            session::reopen_closed_tab(&notebook_clone, &config_clone, &counter_clone);
+            return gtk::glib::Propagation::Stop;
+        }
+
         if config_clone.borrow().keybindings.rename_tab.matches(key, state) {
-            rename_current_tab(&window_clone, &notebook_clone);
+            if let (Some(ui), Some(page)) = (ui::of(&notebook_clone), notebook_clone.nth_page(notebook_clone.current_page())) {
+                tab_bar::rename(&ui, &page);
+            }
             return gtk::glib::Propagation::Stop;
         }
 
@@ -482,7 +574,7 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
             .split_vertical
             .matches(key, state)
         {
-            split_current_tab(&notebook_clone, &config_clone, gtk::Orientation::Horizontal);
+            split_focused_panel(&notebook_clone, Side::Right);
             return gtk::glib::Propagation::Stop;
         }
 
@@ -492,7 +584,7 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
             .split_horizontal
             .matches(key, state)
         {
-            split_current_tab(&notebook_clone, &config_clone, gtk::Orientation::Vertical);
+            split_focused_panel(&notebook_clone, Side::Down);
             return gtk::glib::Propagation::Stop;
         }
 
@@ -576,9 +668,7 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
             .dev_manager
             .matches(key, state)
         {
-            diag_log("DEV_MANAGER MATCHED — calling show_dev_manager_dialog");
-            show_dev_manager_dialog(&window_clone, running_processes_kb.clone());
-            diag_log("DEV_MANAGER — dialog returned");
+            show_dev_manager_dialog(&window_clone, dev_processes());
             return gtk::glib::Propagation::Stop;
         }
 
@@ -623,13 +713,7 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
             .iter()
             .position(|binding| binding.matches(unshifted_key, state));
         if let Some(index) = move_target {
-            move_focused_panel_to_tab(
-                window_clone.upcast_ref(),
-                &notebook_clone,
-                &config_clone,
-                &counter_clone,
-                index as u32,
-            );
+            move_focused_panel_to_tab(&notebook_clone, index as u32);
             return gtk::glib::Propagation::Stop;
         }
 
@@ -656,14 +740,15 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
     window.add_controller(controller);
 
     // Son aktif split terminalini izle
-    let last_focused_terminal: Rc<RefCell<Option<Terminal>>> = Rc::new(RefCell::new(None));
+    let last_focused_terminal: Rc<RefCell<Option<glib::WeakRef<Terminal>>>> = Rc::new(RefCell::new(None));
     {
         let last_focused = last_focused_terminal.clone();
         window.connect_notify_local(Some("focus-widget"), move |win, _| {
             if let Some(widget) = gtk::prelude::GtkWindowExt::focus(win.upcast_ref::<gtk::Window>()) {
                 if let Ok(terminal) = widget.clone().downcast::<Terminal>() {
                     record_focus(&terminal);
-                    *last_focused.borrow_mut() = Some(terminal);
+                    tab_bar::mark_active_panel(&terminal);
+                    *last_focused.borrow_mut() = Some(terminal.downgrade());
                 }
             }
         });
@@ -672,10 +757,13 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
     {
         let last_focused = last_focused_terminal.clone();
         window.connect_is_active_notify(move |win| {
-            if win.is_active() {
+            // Adlandırma alanı gibi açılır pencereler de pencereyi etkinleştirir; odağı onlardan alma.
+            let in_popover = gtk::prelude::GtkWindowExt::focus(win)
+                .is_some_and(|focus| focus.ancestor(gtk::Popover::static_type()).is_some());
+            if win.is_active() && !in_popover {
                 // grab_focus focus-notify'i tetikleyip borrow_mut deneyeceği için
                 // borrow'u kapatıp klonu kullan (reentrant borrow paniğini önler).
-                let terminal = last_focused.borrow().clone();
+                let terminal = last_focused.borrow().as_ref().and_then(|terminal| terminal.upgrade());
                 if let Some(terminal) = terminal {
                     terminal.grab_focus();
                 }
@@ -683,7 +771,9 @@ fn build_ui(app: &gtk::Application, args: &CliArgs) {
         });
     }
 
+    tab_bar::refresh(&ui);
     window.present();
+    ui
 }
 
 fn create_tab(
@@ -691,7 +781,16 @@ fn create_tab(
     config: &Rc<RefCell<Config>>,
     counter: &Rc<Cell<u32>>,
 ) -> Terminal {
-    let terminal_widget = create_terminal_widget(&config.borrow(), None);
+    create_tab_in(notebook, config, counter, None)
+}
+
+fn create_tab_in(
+    notebook: &gtk::Notebook,
+    config: &Rc<RefCell<Config>>,
+    counter: &Rc<Cell<u32>>,
+    cwd: Option<String>,
+) -> Terminal {
+    let terminal_widget = create_terminal_widget(&config.borrow(), cwd);
     append_tab(notebook, config, counter, terminal_widget.scrolled.upcast_ref());
     terminal_widget.terminal.grab_focus();
     attach_font_scroll_handler(&terminal_widget.terminal, config);
@@ -726,24 +825,20 @@ fn append_tab(
     close_button.add_css_class("flat");
 
     let notebook_clone = notebook.clone();
-    let content_clone = content.clone();
+    // Güçlü başvuru kapanan sekmeyi bellekte, programlarını da çalışır tutar.
+    let content_clone = content.downgrade();
     let config_clone = Rc::clone(config);
     let counter_clone = Rc::clone(counter);
     close_button.connect_clicked(move |_| {
-        let page = notebook_clone.page_num(&content_clone);
-        if let Some(page) = page {
-            notebook_clone.remove_page(Some(page));
-            focus_previous_tab(&notebook_clone, page);
-        }
-
-        if notebook_clone.n_pages() == 0 {
-            create_tab(&notebook_clone, &config_clone, &counter_clone);
+        if let Some(content) = content_clone.upgrade() {
+            close_tab(&notebook_clone, &config_clone, &counter_clone, content.upcast_ref());
         }
     });
 
     tab_box.append(&close_button);
 
     let page_index = notebook.append_page(&content, Some(&tab_box));
+    tab_bar::attach(notebook, content.upcast_ref());
     notebook.set_current_page(Some(page_index));
 
     content
@@ -754,49 +849,27 @@ fn close_current_tab(
     config: &Rc<RefCell<Config>>,
     counter: &Rc<Cell<u32>>,
 ) {
-    if let Some(page) = notebook.current_page() {
-        notebook.remove_page(Some(page));
-        focus_previous_tab(notebook, page);
+    if let Some(page) = notebook.nth_page(notebook.current_page()) {
+        close_tab(notebook, config, counter, &page);
+    }
+}
+
+// Sekmeyi geri açılabilecek biçimde kapatır; son sekmenin yerine boş bir sekme açılır.
+fn close_tab(
+    notebook: &gtk::Notebook,
+    config: &Rc<RefCell<Config>>,
+    counter: &Rc<Cell<u32>>,
+    page: &gtk::Widget,
+) {
+    if let Some(index) = notebook.page_num(page) {
+        session::remember_closed_tab(notebook, page, &config.borrow());
+        notebook.remove_page(Some(index));
+        focus_previous_tab(notebook, index);
     }
 
     if notebook.n_pages() == 0 {
         create_tab(notebook, config, counter);
     }
-}
-
-fn rename_current_tab(window: &gtk::ApplicationWindow, notebook: &gtk::Notebook) {
-    let Some(page) = notebook.current_page() else { return };
-    let Some(child) = notebook.nth_page(Some(page)) else { return };
-    let Some(tab_widget) = notebook.tab_label(&child) else { return };
-    let Some(label) = find_tab_label(&tab_widget) else { return };
-
-    let dialog = gtk::Dialog::new();
-    dialog.set_title(Some("Rename Tab"));
-    dialog.set_modal(true);
-    dialog.set_transient_for(Some(window));
-
-    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-    dialog.add_button("Rename", gtk::ResponseType::Ok);
-
-    let content = dialog.content_area();
-    let entry = gtk::Entry::new();
-    entry.set_text(&label.text());
-    entry.set_activates_default(true);
-    content.append(&entry);
-
-    dialog.set_default_response(gtk::ResponseType::Ok);
-    dialog.connect_response(move |dialog, response| {
-        if response == gtk::ResponseType::Ok {
-            let text = entry.text();
-            let new_title = text.trim();
-            if !new_title.is_empty() {
-                label.set_text(new_title);
-            }
-        }
-        dialog.close();
-    });
-
-    dialog.present();
 }
 
 fn find_tab_label(tab_widget: &gtk::Widget) -> Option<gtk::Label> {
@@ -810,32 +883,6 @@ fn find_tab_label(tab_widget: &gtk::Widget) -> Option<gtk::Label> {
     None
 }
 
-fn split_current_tab(
-    notebook: &gtk::Notebook,
-    config: &Rc<RefCell<Config>>,
-    orientation: gtk::Orientation,
-) {
-    let Some(page) = notebook.current_page() else { return };
-    let Some(root) = notebook.nth_page(Some(page)) else { return };
-    let Ok(root_box) = root.clone().downcast::<gtk::Box>() else { return };
-
-    let existing_child = find_root_window(&root.upcast::<gtk::Widget>())
-        .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
-        .and_then(|focus| find_scrolled_ancestor(&focus))
-        .map(|scrolled| scrolled.upcast::<gtk::Widget>())
-        .or_else(|| root_box.first_child());
-    let Some(existing_child) = existing_child else { return };
-
-    // Yeni panel, aktif panelin bulunduğu klasörde başlasın.
-    let active_cwd = find_terminal_in_widget(&existing_child).and_then(|t| terminal_cwd(&t));
-
-    let config_ref = config.borrow();
-    let new_terminal = create_terminal_widget(&config_ref, active_cwd);
-    split_with(&existing_child, new_terminal.scrolled.upcast_ref(), orientation);
-    new_terminal.terminal.grab_focus();
-    attach_font_scroll_handler(&new_terminal.terminal, config);
-}
-
 fn new_split(orientation: gtk::Orientation) -> gtk::Paned {
     let paned = gtk::Paned::new(orientation);
     paned.set_wide_handle(true);
@@ -844,78 +891,30 @@ fn new_split(orientation: gtk::Orientation) -> gtk::Paned {
     paned
 }
 
-// `existing` paneli böler; `new_child` sağa (Horizontal) ya da alta (Vertical) yerleşir.
-fn split_with(existing: &gtk::Widget, new_child: &gtk::Widget, orientation: gtk::Orientation) {
-    let paned = new_split(orientation);
+// Odaktaki panel ve penceresi; odak panelde değilse sekmenin ilk paneli.
+fn focused_panel(notebook: &gtk::Notebook) -> Option<(ui::Ui, gtk::ScrolledWindow)> {
+    let ui = ui::of(notebook)?;
+    let panel = gtk::prelude::GtkWindowExt::focus(&ui.window)
+        .and_then(|focus| find_scrolled_ancestor(&focus))
+        .or_else(|| panels::panels_in(&notebook.nth_page(notebook.current_page())?).into_iter().next())?;
+    Some((ui, panel))
+}
 
-    replace_widget_in_parent(existing, paned.upcast_ref());
-
-    paned.set_start_child(Some(existing));
-    paned.set_end_child(Some(new_child));
+// Yeni panel, aktif panelin bulunduğu klasörde başlar.
+fn split_focused_panel(notebook: &gtk::Notebook, side: Side) {
+    if let Some((ui, panel)) = focused_panel(notebook) {
+        panels::split(&ui, &panel, side, None);
+    }
 }
 
 // Odaktaki paneli `target` sıralı sekmeye taşır (son aktif panelinin altına).
-// Hedef sekme yoksa yeni sekme açılır; kaynak sekmede panel kalmazsa sekme kapanır.
-fn move_focused_panel_to_tab(
-    window: &gtk::Window,
-    notebook: &gtk::Notebook,
-    config: &Rc<RefCell<Config>>,
-    counter: &Rc<Cell<u32>>,
-    target: u32,
-) {
-    let Some(source) = notebook.current_page() else { return };
-    if source == target {
-        return;
+// Hedef sekme yoksa panel yeni sekmeye ayrılır; boşalan sekme kapanır.
+fn move_focused_panel_to_tab(notebook: &gtk::Notebook, target: u32) {
+    let Some((ui, panel)) = focused_panel(notebook) else { return };
+    match (target < notebook.n_pages()).then(|| notebook.nth_page(Some(target))).flatten() {
+        Some(page) => panels::move_to_tab(&ui, &panel, &page),
+        None => panels::move_to_new_tab(&ui, &panel),
     }
-    let Some(source_root) = notebook.nth_page(Some(source)) else { return };
-    let Some(focus) = gtk::prelude::GtkWindowExt::focus(window) else { return };
-    let Some(scrolled) = find_scrolled_ancestor(&focus) else { return };
-    let Some(terminal) = find_terminal_in_widget(scrolled.upcast_ref()) else { return };
-    let Some(parent) = scrolled.parent() else { return };
-    let panel = scrolled.clone().upcast::<gtk::Widget>();
-
-    // Hedefi panel yerinden çıkarılmadan önce belirle; sonradan vazgeçilirse panel kaybolur.
-    let target_page = if target < notebook.n_pages() {
-        let Some(root) = notebook.nth_page(Some(target)) else { return };
-        let anchor = last_active_in_page(notebook, target)
-            .and_then(|t| find_scrolled_ancestor(t.upcast_ref()))
-            .map(|s| s.upcast::<gtk::Widget>())
-            .or_else(|| root.first_child());
-        let Some(anchor) = anchor else { return };
-        Some((root, anchor))
-    } else {
-        None
-    };
-
-    let source_emptied = match parent.downcast::<gtk::Paned>() {
-        Ok(paned) => {
-            collapse_paned(paned, &scrolled);
-            false
-        }
-        Err(parent) => {
-            let Ok(root_box) = parent.downcast::<gtk::Box>() else { return };
-            root_box.remove(&panel);
-            true
-        }
-    };
-
-    let target_root = match target_page {
-        Some((root, anchor)) => {
-            split_with(&anchor, &panel, gtk::Orientation::Vertical);
-            root
-        }
-        None => append_tab(notebook, config, counter, &panel).upcast(),
-    };
-
-    if source_emptied {
-        if let Some(page) = notebook.page_num(&source_root) {
-            notebook.remove_page(Some(page));
-        }
-    }
-    if let Some(page) = notebook.page_num(&target_root) {
-        notebook.set_current_page(Some(page));
-    }
-    terminal.grab_focus();
 }
 
 fn close_focused_panel(window: &gtk::Window, notebook: &gtk::Notebook) -> bool {
@@ -1025,12 +1024,17 @@ fn close_scrolled_widget(
 ) {
     let Some(parent) = scrolled.parent() else { return };
     if parent.clone().downcast::<gtk::Box>().is_ok() {
-        close_tab_or_window(window, notebook);
+        if let Some(page) = notebook.page_num(&parent) {
+            close_tab_or_window(window, notebook, page);
+        }
         return;
     }
 
     let Ok(paned) = parent.downcast::<gtk::Paned>() else { return };
     collapse_paned(paned, scrolled);
+    if let Some(ui) = ui::of(notebook) {
+        tab_bar::refresh(&ui);
+    }
 }
 
 fn collapse_paned(paned: gtk::Paned, removed: &gtk::ScrolledWindow) {
@@ -1099,15 +1103,15 @@ fn find_scrolled_ancestor(widget: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
 thread_local! {
     // En son focuslanan terminaller (en yeni sonda). Kapatılan panel sonrası
     // "en son aktif panele" focus verebilmek için kullanılır.
-    static FOCUS_HISTORY: RefCell<Vec<Terminal>> = RefCell::new(Vec::new());
+    static FOCUS_HISTORY: RefCell<Vec<glib::WeakRef<Terminal>>> = RefCell::new(Vec::new());
 }
 
 fn record_focus(terminal: &Terminal) {
     FOCUS_HISTORY.with(|history| {
         let mut history = history.borrow_mut();
         // Kapatılmış (ağaçtan kopmuş) terminalleri ve mevcut kaydı temizle.
-        history.retain(|t| t.root().is_some() && t != terminal);
-        history.push(terminal.clone());
+        history.retain(|t| t.upgrade().is_some_and(|t| t.root().is_some() && t != *terminal));
+        history.push(terminal.downgrade());
     });
 }
 
@@ -1134,11 +1138,11 @@ fn last_active_in_page(notebook: &gtk::Notebook, page: u32) -> Option<Terminal> 
             .borrow()
             .iter()
             .rev()
+            .filter_map(|terminal| terminal.upgrade())
             .find(|terminal| {
                 terminal.root().is_some()
                     && is_descendant(terminal.upcast_ref::<gtk::Widget>(), &page_child)
             })
-            .cloned()
     })
 }
 
@@ -1156,6 +1160,8 @@ fn is_descendant(widget: &gtk::Widget, ancestor: &gtk::Widget) -> bool {
 fn spawn_shell(terminal: &Terminal, config: &Config, cwd: Option<String>) {
     let shell = config.shell.clone();
     let argv = [shell.as_str()];
+    let environment = cli::panel_env(terminal);
+    let environment = environment.each_ref().map(String::as_str);
     let cwd = cwd
         .filter(|dir| std::path::Path::new(dir).is_dir())
         .unwrap_or_else(|| env::var("HOME").unwrap_or_else(|_| "/".to_string()));
@@ -1164,7 +1170,7 @@ fn spawn_shell(terminal: &Terminal, config: &Config, cwd: Option<String>) {
         PtyFlags::DEFAULT,
         Some(&cwd),
         &argv,
-        &[],
+        &environment,
         gtk::glib::SpawnFlags::DEFAULT,
         || {},
         -1,
@@ -1210,16 +1216,16 @@ fn notify_attention_if_in_background(terminal: &Terminal, title: &str, body: &st
 }
 
 fn attach_attention_notifications(terminal: &Terminal) {
-    let terminal_clone = terminal.clone();
     let last_notified = Rc::new(RefCell::new(std::time::Instant::now() - std::time::Duration::from_secs(10)));
-    terminal.connect_bell(move |_| {
+    // Terminali yakalama: kendine başvuran terminal serbest kalmaz, sekme kapansa da programı yaşar.
+    terminal.connect_bell(move |terminal| {
         // Bell can fire repeatedly; keep notifications readable.
         let mut last = last_notified.borrow_mut();
         if last.elapsed() >= std::time::Duration::from_secs(2) {
             notify_attention_if_in_background(
-                &terminal_clone,
+                terminal,
                 "Termilyon",
-                "Terminal kullanicidan girdi bekliyor olabilir.",
+                "The terminal may be waiting for your input.",
             );
             *last = std::time::Instant::now();
         }
@@ -1234,8 +1240,7 @@ struct TerminalWidget {
 fn attach_font_scroll_handler(terminal: &Terminal, config: &Rc<RefCell<Config>>) {
     let ctrl = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let terminal = terminal.clone();
-    let terminal_ac = terminal.clone();
+    let terminal_weak = terminal.downgrade();
     let config = config.clone();
     ctrl.connect_scroll(move |ctrl, _dx, dy| {
         let modifiers = ctrl
@@ -1257,12 +1262,14 @@ fn attach_font_scroll_handler(terminal: &Terminal, config: &Rc<RefCell<Config>>)
             let cfg = config.borrow();
             let mut font_desc = gtk::pango::FontDescription::from_string(&cfg.font);
             font_desc.set_size(new_size * gtk::pango::SCALE);
-            terminal.set_font(Some(&font_desc));
+            if let Some(terminal) = terminal_weak.upgrade() {
+                terminal.set_font(Some(&font_desc));
+            }
             return gtk::glib::Propagation::Stop;
         }
         gtk::glib::Propagation::Proceed
     });
-    terminal_ac.add_controller(ctrl);
+    terminal.add_controller(ctrl);
 }
 
 fn create_terminal_widget(config: &Config, cwd: Option<String>) -> TerminalWidget {
@@ -1283,15 +1290,17 @@ fn create_terminal_widget(config: &Config, cwd: Option<String>) -> TerminalWidge
 
     spawn_shell(&terminal, config, cwd);
     attach_attention_notifications(&terminal);
+    panel_menu::attach(&terminal);
 
     let scrolled = gtk::ScrolledWindow::new();
     scrolled.set_child(Some(&terminal));
     scrolled.set_hexpand(true);
     scrolled.set_vexpand(true);
 
-    let scrolled_clone = scrolled.clone();
-    terminal.connect_child_exited(move |_, _| {
-        close_scrolled_widget_auto(&scrolled_clone);
+    terminal.connect_child_exited(|terminal, _| {
+        if let Some(scrolled) = find_scrolled_ancestor(terminal.upcast_ref()) {
+            close_scrolled_widget_auto(&scrolled);
+        }
     });
 
     TerminalWidget { scrolled, terminal }
@@ -1451,6 +1460,10 @@ fn apply_tab_styles(
     let palette = |index: usize, fallback: &str| {
         theme.map(|theme| theme.palette[index].clone()).unwrap_or_else(|| rgba(fallback))
     };
+    css.push_str(&tab_color::css());
+    css.push_str(tab_bar::CSS);
+    css.push_str(drag::CSS);
+    css.push_str(panel_menu::CSS);
     css.push_str(&session::preview_css(
         &background,
         &base_fg,
@@ -1540,6 +1553,9 @@ fn reload_config_and_theme(
     let sample_terminal = find_first_terminal_in_notebook(notebook);
     apply_tab_styles(notebook, theme.as_ref(), sample_terminal.as_ref(), Some(&updated));
     apply_config_to_terminals(notebook, &updated, theme.as_ref());
+    if let Some(ui) = ui::of(notebook) {
+        tab_bar::refresh(&ui);
+    }
 }
 
 fn find_first_terminal_in_notebook(notebook: &gtk::Notebook) -> Option<Terminal> {
@@ -1730,6 +1746,7 @@ fn show_keybindings_dialog(window: &gtk::ApplicationWindow, config: &Config) {
 
     add_keybinding_row(&list, "New tab", &config.keybindings.new_tab);
     add_keybinding_row(&list, "Close tab", &config.keybindings.close_tab);
+    add_keybinding_row(&list, "Reopen closed tab", &config.keybindings.reopen_tab);
     add_keybinding_row(&list, "Rename tab", &config.keybindings.rename_tab);
     add_keybinding_row(&list, "Close panel", &config.keybindings.close_panel);
     add_keybinding_row(&list, "Split vertical", &config.keybindings.split_vertical);
@@ -2727,14 +2744,16 @@ fn show_ssh_manager_dialog(window: &gtk::ApplicationWindow, active_term: Option<
     dialog.present();
 }
 
-fn close_tab_or_window(window: &gtk::Window, notebook: &gtk::Notebook) {
-    if let Some(page) = notebook.current_page() {
-        if notebook.n_pages() <= 1 {
-            window.close();
-        } else {
-            notebook.remove_page(Some(page));
-            focus_previous_tab(notebook, page);
-        }
+// Kabuğu biten sekmeyi kapatır; arka plandaysa açık olan sekme ve odağı değişmez.
+fn close_tab_or_window(window: &gtk::Window, notebook: &gtk::Notebook, page: u32) {
+    if notebook.n_pages() <= 1 {
+        window.close();
+        return;
+    }
+    let was_open = notebook.current_page() == Some(page);
+    notebook.remove_page(Some(page));
+    if was_open {
+        focus_previous_tab(notebook, page);
     }
 }
 
@@ -2742,6 +2761,7 @@ fn default_keybindings() -> KeyBindings {
     KeyBindings {
         new_tab: parse_keybinding("Ctrl+Shift+T").unwrap(),
         close_tab: parse_keybinding("Ctrl+Shift+Q").unwrap(),
+        reopen_tab: parse_keybinding("Ctrl+Shift+Z").unwrap(),
         rename_tab: parse_keybinding("Ctrl+Shift+R").unwrap(),
         close_panel: parse_keybinding("Ctrl+D").unwrap(),
         split_vertical: parse_keybinding("Ctrl+Shift+P").unwrap(),
@@ -2773,6 +2793,9 @@ fn apply_keybindings(bindings: &mut KeyBindings, raw: RawKeyBindings) {
     }
     if let Some(value) = raw.close_tab.and_then(|s| parse_keybinding(&s)) {
         bindings.close_tab = value;
+    }
+    if let Some(value) = raw.reopen_tab.and_then(|s| parse_keybinding(&s)) {
+        bindings.reopen_tab = value;
     }
     if let Some(value) = raw.rename_tab.and_then(|s| parse_keybinding(&s)) {
         bindings.rename_tab = value;

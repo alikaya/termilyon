@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 gtk4 = "0.10"
-vte4 = "0.9"
+vte4 = { version = "0.9", features = ["v0_76"] }
 glib = "0.20"
 gio = "0.20"
 serde = { version = "1.0", features = ["derive"] }

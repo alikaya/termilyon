@@ -15,6 +15,7 @@ split_resizer_size = 3
 [keybindings]
 new_tab = "Ctrl+Shift+T"
 close_tab = "Ctrl+Shift+Q"
+reopen_tab = "Ctrl+Shift+Z"
 rename_tab = "Ctrl+Shift+R"
 close_panel = "Ctrl+D"
 split_vertical = "Ctrl+Shift+P"
@@ -40,3 +41,12 @@ tab_6 = "Alt+6"
 tab_7 = "Alt+7"
 tab_8 = "Alt+8"
 tab_9 = "Alt+9"
+
+[look]
+autohide_tab_bar = false
+capsule_tabs = false
+panel_buttons = false
+tab_preview = false
+middle_click_close = false
+dim_inactive_panels = false
+animations = false

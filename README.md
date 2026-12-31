@@ -65,6 +65,7 @@ session_autosave = true
 [keybindings]
 new_tab = "Ctrl+Shift+T"
 close_tab = "Ctrl+Shift+W"
+reopen_tab = "Ctrl+Shift+Z"
 rename_tab = "Ctrl+Shift+R"
 close_panel = "Ctrl+D"
 split_vertical = "Ctrl+Shift+P"
@@ -152,12 +153,23 @@ Override theme file for this run:
 cargo run -- --theme-file /path/to/theme.toml
 ```
 
+Inside a Termilyon window:
+
+```sh
+termilyon tab --cwd ~/project --title api --color green
+termilyon split down          # right (default), left, down or up
+termilyon rename "my work"
+```
+
+These commands act on the panel they are typed in. They cannot run programs or type into a terminal.
+
 ## Keybindings
 
 Defaults (all can be changed via config):
 
 - `Ctrl+Shift+T`: new tab
 - `Ctrl+Shift+W`: close tab
+- `Ctrl+Shift+Z`: reopen the last closed tab with its split layout, name, color and folders; commands are typed at the prompt and wait for `Enter`. The last 10 closed tabs are kept until the window closes
 - `Ctrl+Shift+R`: rename tab
 - `Ctrl+D`: close focused panel (close tab/window if last)
 - `Ctrl+Shift+V`: split vertical (left/right)
@@ -171,13 +183,35 @@ Defaults (all can be changed via config):
 - `Alt+1..9`: switch tab
 - `Shift+Alt+1..9`: move focused panel to that tab, below its last active panel (opens a new tab if it does not exist; the source tab closes if it becomes empty)
 
+## Mouse
+
+- Right-click a tab: set its color, rename, reorder, move it to a new window or close it.
+- Right-click a panel: copy, paste, split in four directions, swap with the neighbor, move to a new tab or window, lock input, clear and reset, panel info. Programs that use the mouse receive the click themselves; `Shift`+right-click always opens the menu.
+- Drag a tab onto a panel to tile it there, onto another tab to reorder it, or out of the window to open it in a new window.
+- In a split tab, a handle appears when the pointer reaches the top edge of a panel. Drag it next to another panel, onto a tab, onto the tab bar (new tab) or out of the window (new window). The target is highlighted before you drop.
+
+## Look
+
+Optional, all off by default:
+
+```toml
+[look]
+autohide_tab_bar = false     # hide the tab bar while there is only one tab
+capsule_tabs = false         # rounded tabs
+panel_buttons = false        # one button per panel in split tabs: click, close or drag
+tab_preview = false          # preview a background tab when hovering over it
+middle_click_close = false   # close a tab with the middle mouse button
+dim_inactive_panels = false  # dim the panels without focus
+animations = false           # animate new splits
+```
+
 ## Sessions
 
-The session manager saves the tabs, split layout, tab names, working directories and running commands of the window under a name, and restores them later. Saving under an existing name updates it.
+The session manager saves the tabs, split layout, tab names and colors, working directories and running commands of the window under a name, and restores them later. Saving under an existing name updates it.
 
 - Restored tabs are added to the current window. A window holding only one idle shell in the home directory is replaced.
 - `Space` or the Preview button shows the selected session's tabs and panels to scale, with each folder and command. `▶ auto` starts by itself, `⏎ waits for Enter` waits for `Enter`.
-- Programs in `session_autorun` start by themselves; any other command is typed at the prompt and waits for `Enter`. `ssh` with a remote command and `claude` with a prompt also wait. `claude` continues the latest conversation of the directory.
+- Programs in `session_autorun` start by themselves; any other command is typed at the prompt and waits for `Enter`. `ssh` with a remote command and `claude` with a prompt also wait. `claude` resumes the conversation that was open in the panel, or the latest one of the directory if it is not known. `codex`, `gemini`, `opencode` and `agy` started without arguments continue their latest conversation.
 - Programs are started again, not resumed: unsaved work and scrollback are not restored.
 - Each window is also saved automatically while it is open and when it closes (`session_autosave = false` turns this off). The last 5 closed windows are listed as "Last session".
 - Files: `~/.config/termilyon/sessions.toml` and `~/.local/state/termilyon/autosave/`. They are readable only by you, but contain command lines as typed, including any secrets passed as arguments.

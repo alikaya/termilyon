@@ -21,6 +21,7 @@ use crate::Config;
 
 const AUTOSAVE_INTERVAL_SECS: u32 = 5;
 const AUTOSAVE_KEEP: usize = 5;
+const CLOSED_TABS_KEEP: usize = 10;
 // Önizlemede bir sekme bu kadar eşit sütun ve satıra bölünür.
 const PREVIEW_COLUMNS: f64 = 100.0;
 const PREVIEW_ROWS: f64 = 30.0;
@@ -38,6 +39,8 @@ pub struct Session {
 struct Tab {
     // Yalnız kullanıcı sekmeyi yeniden adlandırdıysa dolu.
     title: Option<String>,
+    #[serde(default)]
+    color: Option<String>,
     root: Node,
 }
 
@@ -80,7 +83,7 @@ impl Session {
     // Ev klasöründe boş duran tek panel; saklamaya değer bir şey yok.
     fn is_trivial(&self) -> bool {
         match self.tabs.as_slice() {
-            [Tab { title: None, root: Node::Panel { cwd, command: None } }] => {
+            [Tab { title: None, color: None, root: Node::Panel { cwd, command: None } }] => {
                 cwd.is_none() || *cwd == home_dir()
             }
             _ => false,
@@ -103,13 +106,7 @@ fn home_dir() -> Option<String> {
 fn capture(notebook: &gtk::Notebook, config: &Config) -> Option<Session> {
     let mut tabs = Vec::new();
     for index in 0..notebook.n_pages() {
-        let page = notebook.nth_page(Some(index))?;
-        let title = notebook
-            .tab_label(&page)
-            .and_then(|tab| crate::find_tab_label(&tab))
-            .map(|label| label.text().to_string())
-            .filter(|title| !is_default_title(title, &config.tab_title));
-        tabs.push(Tab { title, root: capture_node(&page.first_child()?)? });
+        tabs.push(capture_tab(notebook, &notebook.nth_page(Some(index))?, config)?);
     }
     if tabs.is_empty() {
         return None;
@@ -119,6 +116,32 @@ fn capture(notebook: &gtk::Notebook, config: &Config) -> Option<Session> {
         active_tab: notebook.current_page().unwrap_or(0),
         tabs,
     })
+}
+
+fn capture_tab(notebook: &gtk::Notebook, page: &gtk::Widget, config: &Config) -> Option<Tab> {
+    let (title, color) = tab_style(notebook, page, config);
+    Some(Tab { title, color, root: capture_node(&page.first_child()?)? })
+}
+
+// Kullanıcının verdiği ad ve renk.
+pub type TabStyle = (Option<String>, Option<String>);
+
+pub fn tab_style(notebook: &gtk::Notebook, page: &gtk::Widget, config: &Config) -> TabStyle {
+    let title = notebook
+        .tab_label(page)
+        .and_then(|tab| crate::find_tab_label(&tab))
+        .map(|label| label.text().to_string())
+        .filter(|title| !is_default_title(title, &config.tab_title));
+    (title, crate::tab_color::get(notebook, page))
+}
+
+pub fn set_tab_style(notebook: &gtk::Notebook, page: &gtk::Widget, (title, color): &TabStyle) {
+    if let Some(title) = title {
+        if let Some(label) = notebook.tab_label(page).and_then(|tab| crate::find_tab_label(&tab)) {
+            label.set_text(title);
+        }
+    }
+    crate::tab_color::set(notebook, page, color.as_deref());
 }
 
 fn is_default_title(title: &str, prefix: &str) -> bool {
@@ -161,7 +184,52 @@ fn process_cwd(pid: i32) -> Option<String> {
 }
 
 fn process_command(pid: i32) -> Option<Vec<String>> {
-    parse_cmdline(&fs::read(format!("/proc/{pid}/cmdline")).ok()?)
+    let mut args = parse_cmdline(&fs::read(format!("/proc/{pid}/cmdline")).ok()?)?;
+    unwrap_node(&mut args);
+    if program_name(&args) == "claude" {
+        if let Some(id) = claude_conversation(pid) {
+            resume_conversation(&mut args, &id);
+        }
+    }
+    Some(args)
+}
+
+// codex ve gemini Node betiğidir; süreç listesinde "node …/codex" görünürler.
+fn unwrap_node(args: &mut Vec<String>) {
+    if program_name(args) != "node" {
+        return;
+    }
+    let Some(script) = args.iter().skip(1).position(|arg| !arg.starts_with('-')) else { return };
+    if ["codex", "gemini"].contains(&program_name(&args[script + 1..])) {
+        args.drain(..=script);
+    }
+}
+
+// Çalışan claude sürecinin açık konuşması. Kayıt eski bir süreçten kalmışsa ya da
+// konuşma henüz diske yazılmamışsa None döner; olmayan konuşma sürdürülemez.
+fn claude_conversation(pid: i32) -> Option<String> {
+    let base = PathBuf::from(home_dir()?).join(".claude");
+    let record = fs::read_to_string(base.join(format!("sessions/{pid}.json"))).ok()?;
+    if json_string(&record, "procStart")? != process_start_time(pid as u32)? {
+        return None;
+    }
+    let id = json_string(&record, "sessionId")?;
+    if id.len() != 36 || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return None;
+    }
+    let file = format!("{id}.jsonl");
+    fs::read_dir(base.join("projects"))
+        .ok()?
+        .flatten()
+        .any(|project| project.path().join(&file).is_file())
+        .then(|| id.to_string())
+}
+
+// Düz bir JSON nesnesindeki metin alanı; kaçış içeren değerler beklenmez.
+fn json_string<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let (_, rest) = json.split_once(&format!("\"{key}\""))?;
+    let value = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    value.split_once('"').map(|(value, _)| value)
 }
 
 fn parse_cmdline(raw: &[u8]) -> Option<Vec<String>> {
@@ -192,6 +260,9 @@ fn restore_input(args: &[String], autorun: &[String], shell: &str) -> String {
     let mut args = args.to_vec();
     let safe = match name {
         "claude" => prepare_claude(&mut args),
+        "codex" => continue_latest(&mut args, &["resume", "--last"]),
+        "gemini" => continue_latest(&mut args, &["--resume", "latest"]),
+        "opencode" | "agy" => continue_latest(&mut args, &["--continue"]),
         "ssh" => ssh_is_interactive(&args),
         _ => true,
     };
@@ -211,6 +282,37 @@ fn panel_input(cwd: Option<&str>, command: &[String], autorun: &[String], shell:
         input.truncate(input.trim_end_matches('\n').len());
     }
     input
+}
+
+// "Son konuşma" yerine belirli konuşmayı sürdürür. İstem içeren komuta dokunmaz.
+fn resume_conversation(args: &mut Vec<String>, id: &str) {
+    if !prepare_claude(&mut args.clone()) {
+        return;
+    }
+    let mut kept = Vec::new();
+    let mut rest = args.drain(..).peekable();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "-c" | "--continue" => {}
+            "-r" | "--resume" => {
+                rest.next_if(|value| !value.starts_with('-'));
+            }
+            _ if arg.starts_with("--resume=") => {}
+            _ => kept.push(arg),
+        }
+    }
+    drop(rest);
+    kept.extend(["--resume".to_string(), id.to_string()]);
+    *args = kept;
+}
+
+// Argümansız açılmış yapay zekâ aracında klasördeki son sohbeti sürdürür. Argüman
+// varsa komuta dokunmaz ve kendiliğinden başlatmaz; içinde istem olabilir.
+fn continue_latest(args: &mut Vec<String>, options: &[&str]) -> bool {
+    if args.len() == 1 {
+        args.extend(options.iter().map(|option| option.to_string()));
+    }
+    args[1..].iter().eq(options.iter())
 }
 
 // Klasördeki son konuşmayı sürdürür. Komutta istem metni ya da tanınmayan bir
@@ -304,7 +406,7 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-fn pending_ratio(paned: &gtk::Paned) -> Option<f64> {
+pub fn pending_ratio(paned: &gtk::Paned) -> Option<f64> {
     PENDING_RATIOS.with_borrow(|pending| {
         pending
             .iter()
@@ -313,7 +415,7 @@ fn pending_ratio(paned: &gtk::Paned) -> Option<f64> {
     })
 }
 
-fn has_size(paned: &gtk::Paned) -> bool {
+pub fn has_size(paned: &gtk::Paned) -> bool {
     let max = paned.max_position();
     max > 0 && max < i32::MAX
 }
@@ -330,7 +432,7 @@ fn split_ratio(paned: &gtk::Paned) -> f64 {
     (ratio * 1000.0).round() / 1000.0
 }
 
-fn apply_ratio_when_sized(paned: &gtk::Paned, ratio: f64) {
+pub fn apply_ratio_when_sized(paned: &gtk::Paned, ratio: f64) {
     PENDING_RATIOS.with_borrow_mut(|pending| {
         pending.retain(|(weak, _)| weak.upgrade().is_some());
         pending.push((paned.downgrade(), ratio.clamp(0.02, 0.98)));
@@ -357,16 +459,13 @@ fn apply_ratio_when_sized(paned: &gtk::Paned, ratio: f64) {
 
 // ── Geri yükleme ───────────────────────────────────────────────────────────
 
-fn build_node(node: &Node, config: &Rc<RefCell<Config>>) -> gtk::Widget {
+fn build_node(node: &Node, config: &Rc<RefCell<Config>>, autorun: &[String]) -> gtk::Widget {
     match node {
         Node::Panel { cwd, command } => {
             let widget = crate::create_terminal_widget(&config.borrow(), cwd.clone());
             crate::attach_font_scroll_handler(&widget.terminal, config);
             if let Some(command) = command {
-                let input = {
-                    let config = config.borrow();
-                    panel_input(cwd.as_deref(), command, &config.session_autorun, &config.shell)
-                };
+                let input = panel_input(cwd.as_deref(), command, autorun, &config.borrow().shell);
                 feed_when_ready(&widget.terminal, input);
             }
             widget.scrolled.upcast()
@@ -378,8 +477,8 @@ fn build_node(node: &Node, config: &Rc<RefCell<Config>>) -> gtk::Widget {
                 gtk::Orientation::Horizontal
             };
             let paned = crate::new_split(orientation);
-            paned.set_start_child(Some(&build_node(start, config)));
-            paned.set_end_child(Some(&build_node(end, config)));
+            paned.set_start_child(Some(&build_node(start, config, autorun)));
+            paned.set_end_child(Some(&build_node(end, config, autorun)));
             apply_ratio_when_sized(&paned, *ratio);
             paned.upcast()
         }
@@ -394,27 +493,91 @@ fn restore(
     config: &Rc<RefCell<Config>>,
     counter: &Rc<Cell<u32>>,
 ) {
-    let blank_page = capture(notebook, &config.borrow())
-        .filter(Session::is_trivial)
-        .and_then(|_| notebook.nth_page(Some(0)));
-
-    let mut pages = Vec::new();
-    for tab in &session.tabs {
-        let panel = build_node(&tab.root, config);
-        let page = crate::append_tab(notebook, config, counter, &panel);
-        if let Some(title) = &tab.title {
-            if let Some(label) = notebook.tab_label(&page).and_then(|tab| crate::find_tab_label(&tab)) {
-                label.set_text(title);
-            }
-        }
-        pages.push(page);
-    }
+    let blank_page = blank_page(notebook, &config.borrow());
+    let autorun = config.borrow().session_autorun.clone();
+    let pages: Vec<gtk::Box> = session
+        .tabs
+        .iter()
+        .map(|tab| open_tab(tab, notebook, config, counter, &autorun))
+        .collect();
 
     let Some(active) = pages.get(session.active_tab as usize).or(pages.first()) else { return };
     if let Some(index) = blank_page.and_then(|page| notebook.page_num(&page)) {
         notebook.remove_page(Some(index));
     }
     if let Some(index) = notebook.page_num(active) {
+        notebook.set_current_page(Some(index));
+        crate::focus_terminal_in_page(notebook, index);
+    }
+}
+
+// Pencerede yalnız ev klasöründe boş duran tek panel varsa onun sekmesi.
+fn blank_page(notebook: &gtk::Notebook, config: &Config) -> Option<gtk::Widget> {
+    capture(notebook, config)
+        .filter(Session::is_trivial)
+        .and_then(|_| notebook.nth_page(Some(0)))
+}
+
+fn open_tab(
+    tab: &Tab,
+    notebook: &gtk::Notebook,
+    config: &Rc<RefCell<Config>>,
+    counter: &Rc<Cell<u32>>,
+    autorun: &[String],
+) -> gtk::Box {
+    let panel = build_node(&tab.root, config, autorun);
+    let page = crate::append_tab(notebook, config, counter, &panel);
+    set_tab_style(notebook, page.upcast_ref(), &(tab.title.clone(), tab.color.clone()));
+    page
+}
+
+// ── Kapatılan sekmeyi geri açma ────────────────────────────────────────────
+// Fikir: Desp4le, https://github.com/alikaya/termilyon/pull/1
+
+thread_local! {
+    // (sekme sırası, sekme); yalnız bellekte, pencere kapanınca unutulur.
+    static CLOSED_TABS: RefCell<Vec<(u32, Tab)>> = const { RefCell::new(Vec::new()) };
+}
+
+// Sekme kaldırılmadan önce çağrılır.
+pub fn remember_closed_tab(notebook: &gtk::Notebook, page: &gtk::Widget, config: &Config) {
+    let Some(index) = notebook.page_num(page) else { return };
+    if let Some(tab) = capture_tab(notebook, page, config) {
+        push_closed(index, tab);
+    }
+}
+
+// Bölmeden kapatılan panel yeni sekme olarak geri açılır.
+pub fn remember_closed_panel(panel: &gtk::ScrolledWindow) {
+    let index = crate::find_parent_notebook(panel.upcast_ref()).and_then(|notebook| notebook.current_page());
+    if let Some(root) = capture_node(panel.upcast_ref()) {
+        push_closed(index.map_or(0, |index| index + 1), Tab { title: None, color: None, root });
+    }
+}
+
+fn push_closed(index: u32, tab: Tab) {
+    CLOSED_TABS.with_borrow_mut(|closed| {
+        closed.push((index, tab));
+        if closed.len() > CLOSED_TABS_KEEP {
+            closed.remove(0);
+        }
+    });
+}
+
+// En son kapatılan sekmeyi yerine açar. Komutlar yazılır ama hiçbiri kendiliğinden çalışmaz.
+pub fn reopen_closed_tab(
+    notebook: &gtk::Notebook,
+    config: &Rc<RefCell<Config>>,
+    counter: &Rc<Cell<u32>>,
+) {
+    let Some((index, tab)) = CLOSED_TABS.with_borrow_mut(Vec::pop) else { return };
+    let blank_page = blank_page(notebook, &config.borrow());
+    let page = open_tab(&tab, notebook, config, counter, &[]);
+    if let Some(blank) = blank_page.and_then(|page| notebook.page_num(&page)) {
+        notebook.remove_page(Some(blank));
+    }
+    notebook.reorder_child(&page, Some(index.min(notebook.n_pages() - 1)));
+    if let Some(index) = notebook.page_num(&page) {
         notebook.set_current_page(Some(index));
         crate::focus_terminal_in_page(notebook, index);
     }
@@ -477,16 +640,22 @@ fn process_start_time(pid: u32) -> Option<String> {
     fields.split_whitespace().nth(19).map(str::to_string)
 }
 
+// Aynı süreçte birden çok pencere olabilir; ilki dışındakilerin adına sıra eklenir.
 fn autosave_path() -> Option<PathBuf> {
+    thread_local! {
+        static WINDOWS: Cell<u32> = const { Cell::new(0) };
+    }
+    let window = WINDOWS.replace(WINDOWS.get() + 1);
+    let suffix = if window == 0 { String::new() } else { format!("-{window}") };
     let pid = std::process::id();
-    Some(autosave_dir()?.join(format!("{pid}-{}.toml", process_start_time(pid)?)))
+    Some(autosave_dir()?.join(format!("{pid}-{}{suffix}.toml", process_start_time(pid)?)))
 }
 
 fn belongs_to_running_window(path: &Path) -> bool {
     path.file_stem()
         .and_then(|stem| stem.to_str())
         .and_then(|stem| stem.split_once('-'))
-        .and_then(|(pid, start)| Some((pid.parse::<u32>().ok()?, start)))
+        .and_then(|(pid, start)| Some((pid.parse::<u32>().ok()?, start.split('-').next()?)))
         .is_some_and(|(pid, start)| process_start_time(pid).as_deref() == Some(start))
 }
 
@@ -520,8 +689,10 @@ pub fn start_autosave(
     }
 
     let Some(path) = autosave_path() else { return };
+    let path_on_close = path.clone();
     let last_saved: RefCell<Option<Session>> = RefCell::new(None);
     let notebook = notebook.downgrade();
+    let weak_notebook = notebook.clone();
     let config = config.clone();
     let save = Rc::new(move || {
         let Some(notebook) = notebook.upgrade() else { return false };
@@ -549,8 +720,14 @@ pub fn start_autosave(
     });
 
     let save_on_close = save.clone();
+    let notebook = weak_notebook;
     window.connect_close_request(move |_| {
-        save_on_close();
+        // Bütün panelleri başka pencereye taşınan pencerenin saklanacak oturumu kalmaz.
+        if notebook.upgrade().is_some_and(|notebook| notebook.n_pages() == 0) {
+            let _ = fs::remove_file(&path_on_close);
+        } else {
+            save_on_close();
+        }
         glib::Propagation::Proceed
     });
     glib::timeout_add_seconds_local(AUTOSAVE_INTERVAL_SECS, move || {
@@ -591,6 +768,13 @@ fn panel_rects<'a>(node: &'a Node, area: Rect, out: &mut Vec<(&'a Node, Rect)>) 
 struct PanelInfo {
     folder: String,
     command: Option<PanelCommand>,
+}
+
+// Panelin klasörü ve çalışan programı; kabuk boştaysa program boş metindir.
+pub fn panel_summary(terminal: &Terminal) -> (String, String) {
+    let info = capture_node(terminal.upcast_ref()).and_then(|node| panel_info(&node, &[], ""));
+    let Some(info) = info else { return Default::default() };
+    (info.folder, info.command.map(|command| command.program).unwrap_or_default())
 }
 
 struct PanelCommand {
@@ -1100,9 +1284,10 @@ mod tests {
             name: "iş \"günü\"".to_string(),
             active_tab: 1,
             tabs: vec![
-                Tab { title: None, root: panel("/tmp", Some("htop")) },
+                Tab { title: None, color: None, root: panel("/tmp", Some("htop")) },
                 Tab {
                     title: Some("sunucu".to_string()),
+                    color: Some("green".to_string()),
                     root: Node::Split {
                         vertical: false,
                         ratio: 0.3,
@@ -1144,6 +1329,57 @@ mod tests {
         assert_eq!(input("claude --model opus"), "claude --model opus --continue\n");
         assert_eq!(input("claude düzelt"), "claude 'düzelt'");
         assert_eq!(input("claude -p"), "claude -p");
+    }
+
+    #[test]
+    fn claude_resumes_the_open_conversation() {
+        let resumed = |line: &str| {
+            let mut args = args(line);
+            resume_conversation(&mut args, "ID");
+            args.join(" ")
+        };
+        assert_eq!(resumed("claude"), "claude --resume ID");
+        assert_eq!(resumed("claude --model opus -c"), "claude --model opus --resume ID");
+        assert_eq!(resumed("claude -r eski --verbose"), "claude --verbose --resume ID");
+        assert_eq!(resumed("claude --resume=eski"), "claude --resume ID");
+        // İstem ikinci kez gönderilmesin
+        assert_eq!(resumed("claude düzelt"), "claude düzelt");
+        assert_eq!(input("claude --resume ID"), "claude --resume ID\n");
+    }
+
+    #[test]
+    fn other_assistants_continue_their_latest_chat() {
+        let auto = |line: &str| {
+            let tools = ["codex", "gemini", "opencode"].map(String::from);
+            restore_input(&args(line), &tools, "/bin/zsh")
+        };
+        assert_eq!(auto("codex"), "codex resume --last\n");
+        assert_eq!(auto("codex resume --last"), "codex resume --last\n");
+        assert_eq!(auto("gemini"), "gemini --resume latest\n");
+        assert_eq!(auto("opencode"), "opencode --continue\n");
+        assert_eq!(auto("codex düzelt"), "codex 'düzelt'");
+
+        let mut script = args("node --no-warnings /usr/bin/codex");
+        unwrap_node(&mut script);
+        assert_eq!(script, args("/usr/bin/codex"));
+        let mut other = args("node server.js");
+        unwrap_node(&mut other);
+        assert_eq!(other, args("node server.js"));
+    }
+
+    #[test]
+    fn json_text_fields_are_read() {
+        let json = r#"{"pid":7,"sessionId":"ab-1", "procStart" : "42","n":3}"#;
+        assert_eq!(json_string(json, "sessionId"), Some("ab-1"));
+        assert_eq!(json_string(json, "procStart"), Some("42"));
+        assert_eq!(json_string(json, "pid"), None);
+        assert_eq!(json_string(json, "yok"), None);
+    }
+
+    #[test]
+    fn sessions_without_color_still_load() {
+        let tab: Tab = toml::from_str("[root]\ntype = \"panel\"\ncwd = \"/tmp\"\n").unwrap();
+        assert_eq!(tab, Tab { title: None, color: None, root: panel("/tmp", None) });
     }
 
     #[test]
